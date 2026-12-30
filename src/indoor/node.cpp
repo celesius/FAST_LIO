@@ -2,6 +2,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/int32.hpp>
@@ -78,8 +79,11 @@ class IndoorNode : public rclcpp::Node {
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr matches_;
 
  public:
+  rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr condition_;
   IndoorNode() : Node("indoor_lio") {
     Options options;
+    options.preserve_raw_xy_yaw = declare_parameter("preserve_raw_xy_yaw", false);
+    condition_ = create_publisher<std_msgs::msg::Float64>("lio/conditioning", 10);
     options.imu_prior = declare_parameter("use_imu_prior", false);
     options.ground = declare_parameter("use_ground", false);
     options.sensor_height = declare_parameter("imu_height", 0.41);
@@ -192,6 +196,9 @@ class IndoorNode : public rclcpp::Node {
       corrected_->publish(message(result, "planar_body"));
       cloud_->publish(scan);
       matches_->publish(count);
+      std_msgs::msg::Float64 quality;
+      quality.data = count.data >= 35 ? refiner_->conditioning() : -1.;
+      condition_->publish(quality);
     } catch (const std::invalid_argument &error) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "%s", error.what());
     }

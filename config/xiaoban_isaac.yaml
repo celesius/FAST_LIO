@@ -1,0 +1,58 @@
+/**:
+  ros__parameters:
+    common:
+      imu_topic: /imu/data
+      lid_topic: /odin/points_lio
+      time_offset_lidar_to_imu: 0.0
+      time_sync_en: false
+    cube_side_length: 200.0
+    feature_extract_enable: false
+    filter_size_map: 0.14
+    filter_size_surf: 0.14
+    map_file_path: ./test.pcd
+    mapping:
+      interval_imu: true
+      imu_gap_warning_s: 0.00751
+      settle_time: 1.65
+      stationary_window: 0.65
+      initial_acc_bias_std: 0.001
+      initial_gyro_bias_std: 0.0001
+      acc_cov: 0.0025
+      b_acc_cov: 0.00000001
+      b_gyr_cov: 0.000000001
+      det_range: 25.0
+      extrinsic_R:
+      - 0.9998903975425079
+      - 0.013868714851240157
+      - 0.005181857838743453
+      - -0.013918269333922055
+      - 0.9998565439655477
+      - 0.009652630108914737
+      - -0.005047244895421776
+      - -0.009723694649983263
+      - 0.9999399857398042
+      extrinsic_T:
+      - 0.039621923118829734
+      - -0.04039535298943521
+      - -0.012193586677312851
+      extrinsic_est_en: false
+      fov_degree: 360.0
+      gyr_cov: 0.00001
+    max_iteration: 3
+    pcd_save:
+      interval: -1
+      pcd_save_en: false
+    point_filter_num: 4
+    preprocess:
+      blind: 0.1
+      lidar_type: 2
+      scan_line: 32
+      scan_rate: 10
+      timestamp_unit: 0
+    publish:
+      dense_publish_en: true
+      path_en: false
+      scan_bodyframe_pub_en: false
+      scan_publish_en: true
+    runtime_pos_log_enable: false
+    use_sim_time: false

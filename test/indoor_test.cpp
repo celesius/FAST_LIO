@@ -90,3 +90,34 @@ TEST(Elevation, PreservesRealRampAndRejectsFalseLevelChange) {
 }
 }  // namespace
 }  // namespace indoor
+
+TEST(IndoorGeometry, AThousandInliersDoNotMakeOneWallObservable) {
+  indoor::Matcher matcher;
+  indoor::Cloud wall;
+  for (int i = -800; i <= 800; ++i) wall.emplace_back(1.5, .003*i, .5);
+  indoor::Vec state = indoor::Vec::Zero();
+  matcher.align(wall, state, true);
+  EXPECT_GT(matcher.align(wall, state, false), 500);
+  EXPECT_LT(matcher.conditioning(), 1e-5);
+  EXPECT_GT(std::abs(matcher.weak_direction().y()), .99);
+  for (int i = -800; i <= 800; ++i) wall.emplace_back(.003*i, 1.2, .5);
+  matcher.align(wall, state, true);
+  matcher.align(wall, state, false);
+  EXPECT_GT(matcher.conditioning(), .5);
+}
+
+TEST(IndoorGeometry, KeepEkfPositionWhenOnlyLevelingIsRequested) {
+  indoor::Refiner ref({true, true, .41, true});
+  indoor::State raw, out;
+  indoor::Cloud wall;
+  for (int i=-400; i<=400; ++i) wall.emplace_back(1., i*.004, .4);
+  auto pts = wall;
+  raw.stamp = 100000000;
+  ref.correct(raw, pts, out);
+  for (auto &p : wall) p.x() += .04;
+  raw.p.x() = .04;
+  raw.stamp += 100000000;
+  ref.correct(raw, wall, out);
+  EXPECT_NEAR(out.p.x(), .04, 1e-9);
+  EXPECT_NEAR(wall.front().x(), 1.04, 1e-9);
+}

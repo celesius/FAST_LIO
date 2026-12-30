@@ -14,6 +14,8 @@ class Matcher {
   };
   static constexpr int width = 1024;
   std::vector<Cell> cells_{static_cast<size_t>(width * width)};
+  double ratio_ = 0.;
+  Eigen::Vector2d weak_ = Eigen::Vector2d::Zero();
   bool seeded_ = false;
 
   static int index(double x, double y) {
@@ -58,9 +60,14 @@ class Matcher {
   }
 
  public:
+  double conditioning() const { return ratio_; }
+  Eigen::Vector2d weak_direction() const { return weak_; }
+
   // Input points are relative to the IMU but oriented in the raw world.
   // state = [world x, world y, yaw correction relative to this scan].
   int align(const Cloud &points, Vec &state, bool insert) {
+    ratio_ = 0.;
+    weak_.setZero();
     const Vec prior = state;
     const size_t stride = std::max<size_t>(1, points.size() / 1600);
     int matches = 0;
@@ -84,6 +91,12 @@ class Matcher {
         state = prior;
         return matches;
       }
+      // Remove the numerical prior: it is not a geometric measurement.
+      const double a = h(0,0)-380., d = h(1,1)-380., bxy = h(0,1);
+      const double gap = std::hypot(a-d, 2*bxy);
+      ratio_ = std::max(0., (a+d-gap) / std::max(1e-9, a+d+gap));
+      const double theta = 0.5 * std::atan2(2*bxy, a-d);
+      weak_ << -std::sin(theta), std::cos(theta);
       const Vec step = h.ldlt().solve(b);
       state += step;
       if (step.squaredNorm() < 1e-8) break;

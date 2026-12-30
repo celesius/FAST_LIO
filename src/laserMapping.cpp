@@ -347,6 +347,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
     sig_buffer.notify_all();
 }
 
+double imu_gap_warning = 0.;
 void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
 {
     publish_count ++;
@@ -365,6 +366,8 @@ void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
 
     mtx_buffer.lock();
 
+    if (imu_gap_warning > 0. && last_timestamp_imu > 0. && timestamp - last_timestamp_imu > imu_gap_warning)
+        std::cerr << "IMU gap " << timestamp - last_timestamp_imu << " s at " << timestamp << std::endl;
     if (timestamp < last_timestamp_imu)
     {
         std::cerr << "lidar loop back, clear buffer" << std::endl;
@@ -427,6 +430,12 @@ bool sync_packages(MeasureGroup &meas)
         meas.imu.push_back(imu_buffer.front());
         imu_buffer.pop_front();
     }
+
+    // Borrow the sample covering a partial final interval. It stays queued
+    // because the following scan needs the remainder of the same interval.
+    if (p_imu->needs_bracket() && !imu_buffer.empty() && !meas.imu.empty() &&
+        get_time_sec(meas.imu.back()->header.stamp) < lidar_end_time)
+        meas.imu.push_back(imu_buffer.front());
 
     lidar_buffer.pop_front();
     time_buffer.pop_front();
@@ -894,6 +903,19 @@ public:
 
         Lidar_T_wrt_IMU<<VEC_FROM_ARRAY(extrinT);
         Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
+        p_imu->interval_imu = this->declare_parameter<bool>("mapping.interval_imu", false);
+        imu_gap_warning = this->declare_parameter<double>("mapping.imu_gap_warning_s", 0.);
+        p_imu->settle_time = this->declare_parameter<double>("mapping.settle_time", 0.);
+        p_imu->stationary_window = this->declare_parameter<double>("mapping.stationary_window", 0.);
+        p_imu->initial_acc_bias_std = this->declare_parameter<double>("mapping.initial_acc_bias_std", std::sqrt(.001));
+        p_imu->initial_gyro_bias_std = this->declare_parameter<double>("mapping.initial_gyro_bias_std", .01);
+        p_imu->initial_velocity_std = this->declare_parameter<double>("mapping.initial_velocity_std", 1.);
+        p_imu->initial_gravity_tilt_std = this->declare_parameter<double>("mapping.initial_gravity_tilt_std", std::sqrt(.00001));
+        p_imu->initial_rotation_std = this->declare_parameter<double>("mapping.initial_rotation_std", 1.);
+        if (!(p_imu->initial_velocity_std > 0. && p_imu->initial_gravity_tilt_std > 0. &&
+              p_imu->initial_rotation_std > 0. && p_imu->stationary_window >= 0. && p_imu->settle_time >= 0. &&
+              p_imu->initial_acc_bias_std > 0. && p_imu->initial_gyro_bias_std > 0.))
+            throw std::invalid_argument("Invalid stationary initialization parameters");
         p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
         p_imu->set_gyr_cov(V3D(gyr_cov, gyr_cov, gyr_cov));
         p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
@@ -926,7 +948,7 @@ public:
         {
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
         }
-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
+        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 256, imu_cbk);
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);

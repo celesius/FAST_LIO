@@ -8,6 +8,7 @@ struct Options {
   bool imu_prior = false;
   bool ground = false;
   double sensor_height = 0.41;
+  bool preserve_raw_xy_yaw = false;
 };
 
 class Refiner {
@@ -21,6 +22,7 @@ class Refiner {
  public:
   explicit Refiner(Options options) : options_(options) {}
 
+  double conditioning() const { return matcher_.conditioning(); }
   bool imu(const Sample &s) { return motion_.push(s); }
   bool prediction(State &s) const { return motion_.prediction(s); }
 
@@ -40,7 +42,7 @@ class Refiner {
     }
 
     State propagated;
-    bool use_imu = frames_ && options_.imu_prior && motion_.at(raw.stamp, propagated);
+    bool use_imu = frames_ && !options_.preserve_raw_xy_yaw && options_.imu_prior && motion_.at(raw.stamp, propagated);
     const double dt = seconds(raw.stamp - raw_.stamp);
     out = raw;
     double angle = 0;
@@ -73,6 +75,13 @@ class Refiner {
       // passage. Preserve accumulated correction while following raw motion.
       state.head<2>() = (last_.p + raw.p - raw_.p).head<2>();
       state.z() = yaw(last_.q) - yaw(raw_.q);
+    }
+    // A 5 m, narrow-FOV installation may have too few independent wall
+    // normals to refine horizontal motion. Keep the primary EKF in that
+    // configuration and apply only floor height and roll/pitch corrections.
+    if (options_.preserve_raw_xy_yaw) {
+      state.head<2>() = raw.p.head<2>();
+      state.z() = yaw(raw.q) - yaw(tilt * raw.q);
     }
     out.p.head<2>() = state.head<2>();
     const Quat heading = rotation(Vec(0, 0, state.z()));

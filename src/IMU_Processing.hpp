@@ -36,6 +36,19 @@ class ImuProcess
   ImuProcess();
   ~ImuProcess();
   
+  // Opt-in for interval-average samples expressed in the end body frame.
+  // Keep the normal instantaneous-IMU path for devices with unknown timing.
+  bool interval_imu = false;
+  // Optional stationary startup for a pre-calibrated, SI-unit sensor.
+  double settle_time = 0.;
+  double stationary_window = 0.;
+  double initial_acc_bias_std = std::sqrt(0.001);
+  double initial_gyro_bias_std = 0.01;
+  double initial_velocity_std = 1.;
+  double initial_gravity_tilt_std = std::sqrt(.00001);
+  double initial_rotation_std = 1.;
+  double still_since = -1., first_sample = -1., previous_sample = -1.;
+  bool needs_bracket() const { return interval_imu && !imu_need_init_; }
   void Reset();
   // void Reset(double start_timestamp, const sensor_msgs::ImuConstPtr &lastimu);
   void Reset(double start_timestamp, const sensor_msgs::msg::Imu::ConstSharedPtr &lastimu);
@@ -75,7 +88,7 @@ class ImuProcess
   V3D angvel_last;
   V3D acc_s_last;
   double start_timestamp_;
-  double last_lidar_end_time_;
+  double last_lidar_end_time_ = 0.;
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
@@ -109,6 +122,8 @@ void ImuProcess::Reset()
   imu_need_init_    = true;
   start_timestamp_  = -1;
   init_iter_num     = 1;
+  still_since = first_sample = previous_sample = -1.;
+  last_lidar_end_time_ = 0.;
   v_imu_.clear();
   IMUpose.clear();
   last_imu_.reset(new sensor_msgs::msg::Imu());
@@ -179,6 +194,28 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
     cur_acc << imu_acc.x, imu_acc.y, imu_acc.z;
     cur_gyr << gyr_acc.x, gyr_acc.y, gyr_acc.z;
 
+    if (stationary_window > 0.) {
+      double t = rclcpp::Time(imu->header.stamp).seconds();
+      if (first_sample < 0. || t < previous_sample) first_sample = t;
+      bool reject = !cur_acc.allFinite() || !cur_gyr.allFinite() ||
+          t - first_sample < settle_time || cur_gyr.norm() > .03 ||
+          std::abs(cur_acc.norm() - G_m_s2) > .35 ||
+          (still_since >= 0. && (t <= previous_sample || t - previous_sample > .05 ||
+                                (cur_acc - mean_acc).norm() > .30));
+      previous_sample = t;
+      if (reject) {
+        still_since = -1.;
+        N = 1;
+        continue;
+      }
+      if (still_since < 0.) {
+        still_since = t;
+        mean_acc = cur_acc;
+        mean_gyr = cur_gyr;
+        cov_acc.setZero();
+        cov_gyr.setZero();
+      }
+    }
     mean_acc      += (cur_acc - mean_acc) / N;
     mean_gyr      += (cur_gyr - mean_gyr) / N;
 
@@ -189,6 +226,8 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
 
     N ++;
   }
+  if (stationary_window > 0. && (still_since < 0. ||
+      previous_sample - still_since < stationary_window)) return;
   state_ikfom init_state = kf_state.get_x();
   init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);
   
@@ -205,6 +244,15 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
   init_P(15,15) = init_P(16,16) = init_P(17,17) = 0.0001;
   init_P(18,18) = init_P(19,19) = init_P(20,20) = 0.001;
   init_P(21,21) = init_P(22,22) = 0.00001; 
+  if (stationary_window > 0.) {
+    // A static start fixes the local gauge. An unbounded initial velocity
+    // lets the first few biased scan matches seed a spurious motion.
+    init_P.block<3,3>(3,3).diagonal().setConstant(initial_rotation_std * initial_rotation_std);
+    init_P.block<3,3>(12,12).diagonal().setConstant(initial_velocity_std * initial_velocity_std);
+    init_P.block<2,2>(21,21).diagonal().setConstant(initial_gravity_tilt_std * initial_gravity_tilt_std);
+    init_P.block<3,3>(15,15).diagonal().setConstant(initial_gyro_bias_std * initial_gyro_bias_std);
+    init_P.block<3,3>(18,18).diagonal().setConstant(initial_acc_bias_std * initial_acc_bias_std);
+  }
   kf_state.change_P(init_P);
   last_imu_ = meas.imu.back();
 
@@ -269,12 +317,27 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
       dt = tail_stamp - head_stamp;
     }
     
+    if (interval_imu)
+    {
+      const double begin = std::max(head_stamp, last_lidar_end_time_);
+      const double end = std::min(tail_stamp, pcl_end_time);
+      dt = end - begin;
+      if (dt <= 0.) continue;
+      angvel_avr << tail->angular_velocity.x, tail->angular_velocity.y, tail->angular_velocity.z;
+      acc_avr << tail->linear_acceleration.x, tail->linear_acceleration.y, tail->linear_acceleration.z;
+      // Interval samples already encode specific force in SI units.
+      // get_f evaluates acceleration at the beginning of this integration step.
+      const V3D rate = angvel_avr - imu_state.bg;
+      const double span = tail_stamp - begin;
+      acc_avr = Exp(rate, span) * (acc_avr - imu_state.ba) + imu_state.ba;
+    }
     in.acc = acc_avr;
     in.gyro = angvel_avr;
     Q.block<3, 3>(0, 0).diagonal() = cov_gyr;
     Q.block<3, 3>(3, 3).diagonal() = cov_acc;
     Q.block<3, 3>(6, 6).diagonal() = cov_bias_gyr;
     Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
+    const V3D v0 = imu_state.vel;
     kf_state.predict(dt, Q, in);
 
     /* save the poses at each IMU measurements */
@@ -285,17 +348,25 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
     {
       acc_s_last[i] += imu_state.grav[i];
     }
-    double &&offs_t = tail_stamp - pcl_beg_time;
+    if (interval_imu) {
+      // The EKF's first-order propagation already integrated v0 * dt.
+      acc_s_last = (imu_state.vel - v0) / dt;
+      imu_state.pos += .5 * dt * (imu_state.vel - v0);
+      kf_state.change_x(imu_state);
+    }
+    double offs_t = (interval_imu ? std::min(tail_stamp, pcl_end_time) : tail_stamp) - pcl_beg_time;
     IMUpose.push_back(set_pose6d(offs_t, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
   }
 
   /*** calculated the pos and attitude prediction at the frame-end ***/
   double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
   dt = note * (pcl_end_time - imu_end_time);
-  kf_state.predict(dt, Q, in);
-  
+  if (!interval_imu || imu_end_time < pcl_end_time)
+    kf_state.predict(dt, Q, in);
+
   imu_state = kf_state.get_x();
-  last_imu_ = meas.imu.back();
+  last_imu_ = (interval_imu && imu_end_time > pcl_end_time && meas.imu.size() > 1)
+      ? meas.imu[meas.imu.size() - 2] : meas.imu.back();
   last_lidar_end_time_ = pcl_end_time;
 
   /*** undistort each lidar point (backward propagation) ***/
@@ -354,10 +425,12 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
     last_imu_   = meas.imu.back();
 
     state_ikfom imu_state = kf_state.get_x();
-    if (init_iter_num > MAX_INI_COUNT)
+    if (init_iter_num > MAX_INI_COUNT && (stationary_window <= 0. ||
+        (still_since >= 0. && previous_sample - still_since >= stationary_window)))
     {
       cov_acc *= pow(G_m_s2 / mean_acc.norm(), 2);
       imu_need_init_ = false;
+      if (interval_imu) last_lidar_end_time_ = rclcpp::Time(last_imu_->header.stamp).seconds();
 
       cov_acc = cov_acc_scale;
       cov_gyr = cov_gyr_scale;
