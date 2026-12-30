@@ -33,6 +33,7 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 #include <omp.h>
+#include "indoor/scan_weight.hpp"
 #include <mutex>
 #include <math.h>
 #include <thread>
@@ -90,6 +91,8 @@ string map_file_path, lid_topic, imu_topic;
 double res_mean_last = 0.05, total_residual = 0.0;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
 double gyr_cov = 0.1, acc_cov = 0.1, b_gyr_cov = 0.0001, b_acc_cov = 0.0001;
+// Preserve the legacy squared-distance limit and unweighted update by default.
+double neighbor_limit_sq = 5., plane_tol_m = .1, huber_delta_m = 0.;
 double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min = 0, fov_deg = 0;
 double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
 int    effct_feat_num = 0, time_log_counter = 0, scan_count = 0, publish_count = 0;
@@ -716,14 +719,14 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         {
             /** Find the closest surfaces in the map **/
             ikdtree.Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis);
-            point_selected_surf[i] = points_near.size() < NUM_MATCH_POINTS ? false : pointSearchSqDis[NUM_MATCH_POINTS - 1] > 5 ? false : true;
+            point_selected_surf[i] = points_near.size() < NUM_MATCH_POINTS ? false : pointSearchSqDis[NUM_MATCH_POINTS - 1] > neighbor_limit_sq ? false : true;
         }
 
         if (!point_selected_surf[i]) continue;
 
         VF(4) pabcd;
         point_selected_surf[i] = false;
-        if (esti_plane(pabcd, points_near, 0.1f))
+        if (esti_plane(pabcd, points_near, static_cast<float>(plane_tol_m)))
         {
             float pd2 = pabcd(0) * point_world.x + pabcd(1) * point_world.y + pabcd(2) * point_world.z + pabcd(3);
             float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm());
@@ -797,7 +800,9 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         }
 
         /*** Measuremnt: distance to the closest surface/corner ***/
-        ekfom_data.h(i) = -norm_p.intensity;
+        const double w = indoor::scan_sqrt_weight(norm_p.intensity, huber_delta_m);
+        if (w < 1.) ekfom_data.h_x.row(i) *= w;
+        ekfom_data.h(i) = -w * norm_p.intensity;
     }
     solve_time += omp_get_wtime() - solve_start_;
 }
@@ -909,10 +914,19 @@ public:
         p_imu->stationary_window = this->declare_parameter<double>("mapping.stationary_window", 0.);
         p_imu->initial_acc_bias_std = this->declare_parameter<double>("mapping.initial_acc_bias_std", std::sqrt(.001));
         p_imu->initial_gyro_bias_std = this->declare_parameter<double>("mapping.initial_gyro_bias_std", .01);
+        const double radius = this->declare_parameter<double>("mapping.neighbor_radius_m", std::sqrt(5.));
+        plane_tol_m = this->declare_parameter<double>("mapping.plane_tolerance_m", .1);
+        huber_delta_m = this->declare_parameter<double>("mapping.huber_delta_m", 0.);
+        neighbor_limit_sq = radius * radius;
+        if (!(std::isfinite(neighbor_limit_sq) && radius > 0. && std::isfinite(plane_tol_m) &&
+              plane_tol_m > 0. && std::isfinite(huber_delta_m) && huber_delta_m >= 0.))
+            throw std::invalid_argument("Invalid scan correspondence parameters");
+        p_imu->initial_position_std = this->declare_parameter<double>("mapping.initial_position_std", 1.);
         p_imu->initial_velocity_std = this->declare_parameter<double>("mapping.initial_velocity_std", 1.);
         p_imu->initial_gravity_tilt_std = this->declare_parameter<double>("mapping.initial_gravity_tilt_std", std::sqrt(.00001));
         p_imu->initial_rotation_std = this->declare_parameter<double>("mapping.initial_rotation_std", 1.);
-        if (!(p_imu->initial_velocity_std > 0. && p_imu->initial_gravity_tilt_std > 0. &&
+        if (!(std::isfinite(p_imu->initial_position_std) && p_imu->initial_position_std > 0. &&
+              p_imu->initial_velocity_std > 0. && p_imu->initial_gravity_tilt_std > 0. &&
               p_imu->initial_rotation_std > 0. && p_imu->stationary_window >= 0. && p_imu->settle_time >= 0. &&
               p_imu->initial_acc_bias_std > 0. && p_imu->initial_gyro_bias_std > 0.))
             throw std::invalid_argument("Invalid stationary initialization parameters");

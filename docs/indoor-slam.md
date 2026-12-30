@@ -68,3 +68,29 @@ ros2 run fast_lio indoor_slam --ros-args -p output_dir:="$HOME/slam_xiaoban_01" 
 ```
 
 Report horizontal errors for raw odometry and optimized keyframes separately. Align only at startup. Audit every inserted loop against the relative simulation pose at both keyframe times. Neither wheel odometry nor simulator poses are required by the estimator.
+
+## Stationary initialization and robust point-to-plane updates
+
+The simulator starts at rest and defines the local origin at initialization. The optional `mapping.initial_position_std` sets the initial position standard deviation in meters only when `stationary_window` is enabled. The default 1 m retains the original covariance. In the Xiaoban simulation the local position, rotation and velocity standard deviations are 0.002 m, 0.003 rad and 0.005 m/s. The uncertainty is relative to the initial local frame. It does not describe the robot's global location. The smaller process noise values apply to the interval-average, low-bias simulation IMU. Measure noise and biases before using hardware.
+
+The following correspondence settings control the iterated point-to-plane update.
+
+| Parameter | Default | Xiaoban Isaac | Effect |
+| --- | ---: | ---: | --- |
+| `mapping.neighbor_radius_m` | √5 | 0.55 | Limit the distance to the farthest support point |
+| `mapping.plane_tolerance_m` | 0.10 | 0.045 | Maximum support distance allowed in the existing plane fit |
+| `mapping.huber_delta_m` | 0 | 0.025 | Downweight large residuals by applying the square root of the Huber weight to both the Jacobian and innovation. Zero disables this weighting |
+
+For a new sensor, check the usable match count and conditioning in open spaces, along walls and through turns. A short neighborhood can discard useful distant returns in sparse scans. Test the same packets with only the settings of interest changed.
+
+### Offline regression on the 10 m simulation profile
+
+Three recorded IMU and range streams were processed on separate ROS 2 domains, preserving the original times. Horizontal errors use a single initial position and heading alignment. Ground truth was used only for scoring. The test compares the combined profile against its predecessor. Individual settings may interact.
+
+| Recording | Output scans | Previous RMSE / peak (m) | New RMSE / peak (m) |
+| --- | ---: | --- | --- |
+| 062 | 13 | 0.61244 / 0.80132 | 0.00286 / 0.00397 |
+| 063 | 3463 | 0.18401 / 0.50621 | 0.02887 / 0.09960 |
+| 067 | 4153 | 0.19911 / 0.26912 | 0.03294 / 0.08287 |
+
+Recording 062 ends at 3.9 seconds after the startup watchdog trips. These comparisons do not establish mission completion or hardware performance. The original trials retain their failure labels.

@@ -15,9 +15,16 @@
       imu_gap_warning_s: 0.00751
       settle_time: 1.65
       stationary_window: 0.65
+      initial_position_std: 0.002
+      neighbor_radius_m: 0.55
+      plane_tolerance_m: 0.045
+      huber_delta_m: 0.025
+      initial_velocity_std: 0.005
+      initial_rotation_std: 0.003
+      initial_gravity_tilt_std: 0.001
       initial_acc_bias_std: 0.001
       initial_gyro_bias_std: 0.0001
-      acc_cov: 0.0025
+      acc_cov: 0.0001
       b_acc_cov: 0.00000001
       b_gyr_cov: 0.000000001
       det_range: 25.0
@@ -37,7 +44,7 @@
       - -0.012193586677312851
       extrinsic_est_en: false
       fov_degree: 360.0
-      gyr_cov: 0.00001
+      gyr_cov: 0.000001
     max_iteration: 3
     pcd_save:
       interval: -1

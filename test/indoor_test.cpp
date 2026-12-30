@@ -1,10 +1,21 @@
 #include <gtest/gtest.h>
 #include "indoor/refiner.hpp"
+#include "indoor/scan_weight.hpp"
 
 namespace indoor {
 namespace {
 constexpr Time ms = 1000000;
 const Vec gravity(0, 0, 9.81);
+
+TEST(ScanWeight, LinearCoreAndBoundedInfluence) {
+  EXPECT_EQ(scan_sqrt_weight(.08, 0.), 1.);
+  EXPECT_EQ(scan_sqrt_weight(0., .02), 1.);
+  EXPECT_EQ(scan_sqrt_weight(.02, .02), 1.);
+  for (const double e : {.08, -.08, .24}) {
+    const double w = scan_sqrt_weight(e, .02);
+    EXPECT_NEAR(w*w*e, std::copysign(.02, e), 1.e-12);
+  }
+}
 
 TEST(Motion, DelayedCorrectionInterpolatesAtScanEnd) {
   Motion motion;

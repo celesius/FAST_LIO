@@ -44,6 +44,7 @@ class ImuProcess
   double stationary_window = 0.;
   double initial_acc_bias_std = std::sqrt(0.001);
   double initial_gyro_bias_std = 0.01;
+  double initial_position_std = 1.;
   double initial_velocity_std = 1.;
   double initial_gravity_tilt_std = std::sqrt(.00001);
   double initial_rotation_std = 1.;
@@ -247,6 +248,7 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
   if (stationary_window > 0.) {
     // A static start fixes the local gauge. An unbounded initial velocity
     // lets the first few biased scan matches seed a spurious motion.
+    init_P.block<3,3>(0,0).diagonal().setConstant(initial_position_std * initial_position_std);
     init_P.block<3,3>(3,3).diagonal().setConstant(initial_rotation_std * initial_rotation_std);
     init_P.block<3,3>(12,12).diagonal().setConstant(initial_velocity_std * initial_velocity_std);
     init_P.block<2,2>(21,21).diagonal().setConstant(initial_gravity_tilt_std * initial_gravity_tilt_std);
