@@ -138,4 +138,7 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(PROGRAMS scripts/indoor_slam.py DESTINATION lib/${PROJECT_NAME} RENAME indoor_slam)
+install(FILES scripts/indoor_graph.py scripts/indoor_recovery.py DESTINATION lib/${PROJECT_NAME})
+
 ament_package()
