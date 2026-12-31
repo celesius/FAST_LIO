@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """ROS 2 backend. Consumes registered clouds, never commands the robot."""
-from pathlib import Path
+from array import array
 import json
-import os
 import signal
+import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -11,11 +11,12 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from nav_msgs.msg import Odometry, Path as PathMsg
 from sensor_msgs.msg import PointCloud2, PointField
-from geometry_msgs.msg import PoseStamped, TransformStamped
-from std_msgs.msg import Int32
+from geometry_msgs.msg import PoseStamped, TransformStamped, PoseWithCovarianceStamped
+from std_msgs.msg import Int32, String, Header
 from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
-from indoor_graph import Backend, Rotation
+from indoor_graph import Rotation
+from map_session import Session
 
 
 def matrix(pose):
@@ -44,10 +45,23 @@ def xyz(m):
 class IndoorSlam(Node):
     def __init__(self):
         super().__init__('indoor_slam')
-        self.graph = Backend(self.declare_parameter("anchor_sigma", 0.).value)
         self.frame = self.declare_parameter('global_frame', 'slam_map').value
-        self.directory = Path(self.declare_parameter('output_dir', 'slam_result').value)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.session = Session(
+            self.declare_parameter('mode', 'slam').value,
+            self.declare_parameter('map_dir', '').value,
+            self.declare_parameter('output_dir', 'slam_result').value,
+            self.frame, self.declare_parameter('anchor_sigma', 0.).value,
+            self.declare_parameter('tracking_period', .45).value,
+            self.declare_parameter('submap_window', 14).value)
+        self.graph = self.session.graph
+        self.auto_save = self.declare_parameter('save_on_loop', True).value
+        self.status = self.create_publisher(String, 'slam/status', 10)
+        self.create_subscription(PoseWithCovarianceStamped, 'initialpose', self.initial, 1)
+        self.create_service(Trigger, 'slam/relocalize', self.relocalize)
+        self.last_state = None
+        self.map_subs = 0
+        self.wall_scan = None
+        self.create_timer(.8, self.monitor)
         self.parent = None
         self.pending = {}
         self.last_stamp = -1
@@ -60,6 +74,53 @@ class IndoorSlam(Node):
         self.create_subscription(Odometry, 'planar/odometry', self.receive, qos_profile_sensor_data)
         self.create_subscription(PointCloud2, 'planar/cloud', self.receive, qos_profile_sensor_data)
         self.create_service(Trigger, 'slam/save', self.save_service)
+
+    def initial(self, msg):
+        if msg.header.frame_id != self.frame:
+            self.get_logger().warn('initialpose must be in global_frame')
+            return
+        try:
+            pose = matrix(msg.pose.pose)
+            if not np.isfinite(pose).all() or not self.session.initialize(pose):
+                self.get_logger().warn('Initial pose ignored in current mode')
+        except ValueError as exc:
+            self.get_logger().warn(str(exc))
+
+    def relocalize(self, req, res):
+        res.success = self.session.initialize(None)
+        res.message = 'Searching' if res.success else 'Restart the mapping session to change its origin'
+        return res
+
+    def report(self):
+        loc = self.session.localizer
+        state = self.session.status
+        if self.wall_scan is not None and time.monotonic()-self.wall_scan > 1.:
+            state = 'STALE'
+        msg = dict(mode=self.session.mode, state=state,
+                   score=round(loc.score, 4) if loc else None,
+                   margin=round(loc.margin, 4) if loc else None,
+                   searches=loc.searches if loc else 0,
+                   keyframes=len(self.graph.poses) if self.graph else 0,
+                   loops=len(self.graph.loops) if self.graph else 0)
+        self.status.publish(String(data=json.dumps(msg)))
+        self.last_state = state
+
+    def monitor(self):
+        self.report()
+        count = self.map.get_subscription_count()
+        if count > self.map_subs and self.session.localizer:
+            header = Header(frame_id=self.frame)
+            self.publish_map(header)
+        self.map_subs = count
+
+    def publish_map(self, header):
+        pts = self.session.points()
+        cloud = PointCloud2(header=header, height=1, width=len(pts), is_dense=True,
+                            point_step=12, row_step=len(pts)*12)
+        cloud.fields = [PointField(name=k, offset=i*4, datatype=7, count=1)
+                        for i, k in enumerate('xyz')]
+        cloud.data = array('B',pts.astype('<f4', copy=False).tobytes())
+        self.map.publish(cloud)
 
     def receive(self, msg):
         stamp = msg.header.stamp
@@ -80,14 +141,16 @@ class IndoorSlam(Node):
                 od.header.frame_id != self.parent or scan.header.frame_id != self.parent):
             raise ValueError('Registered scan and odometry need a common continuous frame distinct from global_frame')
         self.last_stamp = key
+        self.wall_scan = time.monotonic()
         t = key * 1e-9
         T = matrix(od.pose.pose)
         graph = self.graph
-        old = len(graph.loops)
-        added = graph.add(t, T, xyz(scan))
-        if not graph.poses:
+        old = len(graph.loops) if graph else 0
+        C, added = self.session.process(t, T, xyz(scan))
+        if self.session.status != self.last_state:
+            self.report()
+        if C is None:
             return
-        C = graph.corrections[-1]
         tf = TransformStamped()
         tf.header.stamp, tf.header.frame_id, tf.child_frame_id = stamp, self.frame, self.parent
         fill(C, tf.transform.translation, tf.transform.rotation)
@@ -99,54 +162,39 @@ class IndoorSlam(Node):
         self.odom.publish(out)
         if added:
             self.count.publish(Int32(data=len(graph.loops)))
-            path = PathMsg(header=tf.header)
-            for s, corr, pose in zip(graph.stamps, graph.corrections, graph.poses):
-                p = PoseStamped()
-                p.header.frame_id = self.frame
-                p.header.stamp = rclpy.time.Time(nanoseconds=int(round(s * 1e9))).to_msg()
-                fill(corr @ pose, p.pose.position, p.pose.orientation)
-                path.poses.append(p)
-            self.path.publish(path)
+            if self.path.get_subscription_count():
+                self.publish_path(tf.header)
             if len(graph.loops) > old:
                 self.get_logger().info('LOOP ' + json.dumps(graph.loops[-1]))
-            if len(graph.poses) % 25 == 0 or len(graph.loops) > old:
-                self.save(False)
-        if self.map.get_subscription_count() and (t-self.last_map >= 6. or len(graph.loops) > old):
-            pts = graph.map_points()
-            cloud = PointCloud2(header=tf.header, height=1, width=len(pts), is_dense=True,
-                                point_step=12, row_step=len(pts)*12)
-            cloud.fields = [PointField(name=k, offset=i*4, datatype=7, count=1)
-                            for i, k in enumerate('xyz')]
-            cloud.data = pts.astype('<f4', copy=False).tobytes()
-            self.map.publish(cloud)
+                if self.auto_save:
+                    self.safe_save()
+        if (graph is not None and self.map.get_subscription_count() and
+                (t-self.last_map >= 6. or len(graph.loops) > old)):
+            self.publish_map(tf.header)
             self.last_map = t
 
-    def save(self, full=True):
+    def publish_path(self, header):
         graph = self.graph
-        if not graph.frames:
+        path = PathMsg(header=header)
+        for s, corr, pose in zip(graph.stamps, graph.corrections, graph.poses):
+            p = PoseStamped()
+            p.header.frame_id = self.frame
+            p.header.stamp = rclpy.time.Time(nanoseconds=int(round(s * 1e9))).to_msg()
+            fill(corr @ pose, p.pose.position, p.pose.orientation)
+            path.poses.append(p)
+        self.path.publish(path)
+
+    def safe_save(self):
+        try:
+            return self.session.save()
+        except (OSError, ValueError) as exc:
+            self.get_logger().error(f'Map save failed: {exc}')
             return False
-        def put(name, data):
-            path = self.directory / name
-            tmp = path.with_suffix('.tmp')
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
-        graph.refresh()
-        result = dict(frame=self.frame, anchor_sigma=graph.anchor_sigma, keyframes=len(graph.frames), trials=graph.trials,
-                      stamps=graph.stamps, loops=graph.loops,
-                      local=[p.tolist() for p in graph.poses],
-                      optimized=[(c @ p).tolist() for c,p in zip(graph.corrections, graph.poses)])
-        put('graph.json', json.dumps(result).encode())
-        if full:
-            pts = graph.map_points()
-            header = ('VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n'
-                      f'WIDTH {len(pts)}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\n'
-                      f'POINTS {len(pts)}\nDATA binary\n')
-            put('optimized.pcd', header.encode('ascii') + pts.astype('<f4', copy=False).tobytes())
-        return True
 
     def save_service(self, req, res):
-        res.success = self.save()
-        res.message = str(self.directory.resolve()) if res.success else 'No keyframes yet'
+        res.success = self.safe_save()
+        res.message = (str(self.session.directory) if res.success else
+                       'Read-only mode, no verified keyframes or write failure. Check slam/status and logs.')
         return res
 
 
@@ -163,7 +211,9 @@ def main():
         while not stopping and rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.2)
     finally:
-        node.save()
+        node.safe_save()
+        if node.graph is not None:
+            node.graph.frames.file.close()
         node.destroy_node()
         rclpy.shutdown()
 

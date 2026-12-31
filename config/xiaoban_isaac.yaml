@@ -68,6 +68,7 @@
       scan_rate: 10
       timestamp_unit: 0
     publish:
+      high_rate_en: true
       dense_publish_en: true
       path_en: false
       scan_bodyframe_pub_en: false

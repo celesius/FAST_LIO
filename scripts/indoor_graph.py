@@ -4,6 +4,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 import gtsam as g
+from map_store import Frames
 
 
 def apply(T, p):
@@ -143,12 +144,13 @@ def verify_current(T, hits, target, center):
 
 
 class Backend:
-    def __init__(self, anchor_sigma=0.):
+    def __init__(self, anchor_sigma=0., directory=None):
         if not np.isfinite(anchor_sigma) or anchor_sigma < 0:
             raise ValueError('anchor_sigma must be finite and nonnegative')
         self.anchor_sigma = anchor_sigma
-        self.poses, self.frames, self.stamps, self.paths = [], [], [], []
-        self.descriptors, self.submaps = [], []
+        self.poses, self.frames, self.stamps, self.paths = [], Frames(directory), [], []
+        self.descriptors, self.sessions, self.fixes = [], [], {}
+        self.frozen = self.legacy = None
         self.solver = g.ISAM2()
         self.corrections, self.loops = [], []
         self.last_loop = -1e6
@@ -159,33 +161,45 @@ class Backend:
         self.confirmations = 0
         self.prev = None
 
-    def add(self, stamp, pose, cloud):
+    def submap(self, i):
+        # Materialize a submap only for an active candidate, never across a restart.
+        start = max(s for s in self.sessions if s <= i)
+        sub = voxel(np.vstack(self.frames[max(i-4, start):i+1]), .135)
+        return sub[np.linalg.norm(sub-self.poses[i][:3, 3], axis=1) < 5.]
+
+    def add(self, stamp, pose, cloud, *, start=False, fix=None, replay=False, edge=None):
         if (not np.isfinite(pose).all() or not np.isfinite(stamp)
-                or (self.stamps and stamp <= self.stamps[-1])):
+                or (self.stamps and not start and stamp <= self.stamps[-1])):
             return False
         xyz = pose[:3, 3]
-        if self.prev is not None:
+        if self.prev is not None and not start:
             self.length += np.linalg.norm(xyz - self.prev)
         self.prev = xyz.copy()
         i = len(self.poses)
-        if i:
+        if i and not start:
             rel = inverse(self.poses[-1]) @ pose
-            if (np.linalg.norm(rel[:3, 3]) < .48 and
+            if not replay and (np.linalg.norm(rel[:3, 3]) < .48 and
                     Rotation.from_matrix(rel[:3, :3]).magnitude() < .48 and
                     stamp - self.stamps[-1] < 5.):
                 return False
-        cloud = cloud[np.isfinite(cloud).all(1)]
-        cloud = cloud[np.linalg.norm(cloud - xyz, axis=1) < 5.15]
-        if len(cloud) < 80:
-            return False
+        if not replay:
+            cloud = cloud[np.isfinite(cloud).all(1)]
+            cloud = cloud[np.linalg.norm(cloud - xyz, axis=1) < 5.15]
+            if len(cloud) < 80:
+                return False
+            cloud = voxel(cloud, .075)
+        if not i or start:
+            if i and fix is None:
+                raise ValueError('Restart requires a verified map match')
+            self.sessions.append(i)
+            self.last_loop, self.last_loop_path = -1e6, -100.
+            self.pending = None
+        self.frames.append(cloud, xyz)
         self.poses.append(pose.copy())
-        self.frames.append(voxel(cloud, .075).astype(np.float32))
         self.paths.append(self.length)
         self.stamps.append(stamp)
-        self.corrections.append(self.corrections[-1].copy() if i else np.eye(4))
-        sub = voxel(np.vstack(self.frames[-5:]), .135)
-        sub = sub[np.linalg.norm(sub - xyz, axis=1) < 5.]
-        self.submaps.append(sub)
+        self.corrections.append(self.corrections[-1].copy() if i and not start else np.eye(4))
+        sub = self.submap(i)
         self.descriptors.append(descriptor(sub, xyz))
         graph, initial = g.NonlinearFactorGraph(), g.Values()
         seed = self.corrections[i] @ pose
@@ -193,7 +207,7 @@ class Backend:
         diag = g.noiseModel.Diagonal.Sigmas
         if i == 0:
             graph.add(g.PriorFactorPose3(0, g.Pose3(pose), diag(np.full(6, 1e-5))))
-        else:
+        elif not start:
             noise = diag(np.array([.0006, .0006, .0012, .032, .032, .008]))
             graph.add(g.BetweenFactorPose3(i-1, i, g.Pose3(rel), noise))
             # A scan-to-map frontend already includes long-baseline links.
@@ -203,22 +217,29 @@ class Backend:
                 sigma = self.anchor_sigma
                 anchor = diag(np.array([.03, .03, .03, sigma, sigma, sigma]))
                 graph.add(g.PriorFactorPose3(i, g.Pose3(pose), anchor))
-        found = self.find_loop(i) if i >= 12 and stamp - self.last_loop > 9. and self.length - self.last_loop_path > 3. else None
+        if fix is not None:
+            self.fixes[i] = fix.tolist()
+            noise = diag(np.array([.04, .04, .04, .09, .09, .08]))
+            robust = g.noiseModel.Robust.Create(g.noiseModel.mEstimator.Huber.Create(1.345), noise)
+            graph.add(g.PriorFactorPose3(i, g.Pose3(fix), robust))
+        found = self.find_loop(i) if not replay and i >= 12 and stamp - self.last_loop > 9. and self.length - self.last_loop_path > 3. else None
         if found is not None:
             j, T, score, overlap, error = found
             measurement = inverse(self.corrections[j] @ self.poses[j]) @ T @ seed
+            edge = dict(i=i, j=j, stamp=stamp, score=score, overlap=overlap,
+                        rmse=error, measurement=measurement.tolist(),
+                        change=float(np.linalg.norm(apply(T, seed[:3,3])-seed[:3,3])))
+        if edge is not None:
             noise = diag(np.array([.025, .025, .032, .065, .065, .055]))
             robust = g.noiseModel.Robust.Create(g.noiseModel.mEstimator.Huber.Create(1.345), noise)
-            graph.add(g.BetweenFactorPose3(j, i, g.Pose3(measurement), robust))
-            self.last_loop = stamp
-            self.last_loop_path = self.length
-            self.loops.append(dict(i=i, j=j, stamp=stamp, score=score, overlap=overlap,
-                                   rmse=error, measurement=measurement.tolist(), change=float(np.linalg.norm(apply(T, seed[:3,3])-seed[:3,3]))))
+            graph.add(g.BetweenFactorPose3(edge['j'], i, g.Pose3(np.array(edge['measurement'])), robust))
+            self.last_loop, self.last_loop_path = stamp, self.length
+            self.loops.append(edge)
         self.solver.update(graph, initial)
-        if found is not None:
+        if edge is not None:
             for _ in range(4):
                 self.solver.update()
-        if found is not None or (self.loops and self.anchor_sigma and i % 5 == 0):
+        if not replay and (edge is not None or fix is not None or (self.loops and self.anchor_sigma and i % 5 == 0)):
             self.refresh()
         return True
 
@@ -231,7 +252,8 @@ class Backend:
         pose = self.corrections[i] @ self.poses[i]
         candidates = []
         for j in range(i-10):
-            if self.stamps[i]-self.stamps[j] < 30 or self.paths[i]-self.paths[j] < 10:
+            if j >= self.sessions[-1] and (self.stamps[i]-self.stamps[j] < 30 or
+                                          self.paths[i]-self.paths[j] < 10):
                 continue
             d = np.linalg.norm((self.corrections[j] @ self.poses[j])[:3,3] - pose[:3,3])
             if d > 1.6:
@@ -241,10 +263,10 @@ class Backend:
                 candidates.append((score - .14*d, score, j, shift))
         if not candidates:
             return None
-        src = apply(self.corrections[i], self.submaps[i])
+        src = apply(self.corrections[i], self.submap(i))
         for _, score, j, shift in sorted(candidates, reverse=True)[:2]:
             self.trials += 1
-            dst = apply(self.corrections[j], self.submaps[j])
+            dst = apply(self.corrections[j], self.submap(j))
             fit = register(src, dst, pose[:3,3], shift)
             if fit is None:
                 continue
@@ -273,7 +295,10 @@ class Backend:
         return None
 
     def map_points(self, resolution=.08):
-        if not self.frames:
-            return np.empty((0,3), np.float32)
-        return voxel(np.vstack([apply(c, frame).astype(np.float32)
-                                for c, frame in zip(self.corrections, self.frames)]), resolution)
+        result = self.frozen if self.frozen is not None else np.empty((0,3), np.float32)
+        # Peak allocation is a voxel map plus one chunk, not every historical return.
+        for lo in range(0, len(self.frames), 32):
+            batch = [apply(self.corrections[k], self.frames[k]).astype(np.float32)
+                     for k in range(lo, min(lo+32, len(self.frames)))]
+            result = voxel(np.vstack([result] + batch), resolution)
+        return result

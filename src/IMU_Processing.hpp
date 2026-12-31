@@ -49,6 +49,7 @@ class ImuProcess
   double initial_gravity_tilt_std = std::sqrt(.00001);
   double initial_rotation_std = 1.;
   double still_since = -1., first_sample = -1., previous_sample = -1.;
+  double acceleration_scale() const { return G_m_s2 / mean_acc.norm(); }
   bool needs_bracket() const { return interval_imu && !imu_need_init_; }
   void Reset();
   // void Reset(double start_timestamp, const sensor_msgs::ImuConstPtr &lastimu);

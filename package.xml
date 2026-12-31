@@ -3,12 +3,8 @@
   <name>fast_lio</name>
   <version>0.0.0</version>
 
-  <description>
-    This is a modified version of LOAM which is original algorithm
-    is described in the following paper:
-    J. Zhang and S. Singh. LOAM: Lidar Odometry and Mapping in Real-time.
-    Robotics: Science and Systems Conference (RSS). Berkeley, CA, July 2014.
-  </description>
+  <description>fast-lio2-slam for Xiaoban. ROS 2 FAST-LIO2 odometry, indoor loop closure,
+    prior-map localization and multi-session mapping.</description>
 
   <maintainer email="dev@livoxtech.com">claydergc</maintainer>
 
@@ -33,6 +29,7 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>std_srvs</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <test_depend>ament_cmake_gtest</test_depend>

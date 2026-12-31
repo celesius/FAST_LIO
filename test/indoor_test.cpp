@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "indoor/high_rate.hpp"
 #include "indoor/horizontal_guard.hpp"
 #include "indoor/pose_covariance.hpp"
 #include "indoor/refiner.hpp"
@@ -209,4 +210,26 @@ TEST(Odometry, PoseCovarianceInParentFrame) {
   EXPECT_NEAR(out(3, 3), 5., 1.e-10);
   EXPECT_NEAR(out(4, 4), 4., 1.e-10);
   EXPECT_NEAR(out(0, 4), .2, 1.e-10);
+}
+
+TEST(HighRate, DelayedAnchorBiasCorrectionAndGap) {
+  indoor::HighRate predictor;
+  indoor::State out, anchor;
+  indoor::Vec rate;
+  const auto sample = [](int i) {
+    return indoor::Sample{i * 5000000LL, {.4, 0., 9.81}, {0., 0., .1}};
+  };
+  for (int i = 0; i <= 9; ++i) EXPECT_FALSE(predictor.push(sample(i), out, rate));
+  anchor.v.x() = .5;
+  anchor.stamp = 23000000;
+  predictor.correct(anchor, {0.,0.,.1}, {.4,0.,0.}, {0.,0.,-9.81}, true, 1.);
+  EXPECT_TRUE(predictor.push(sample(10), out, rate));
+  EXPECT_NEAR(out.p.x(), .0135, 1e-10);
+  EXPECT_LT(rate.norm(), 1e-10);
+  EXPECT_NEAR(out.q.w(), 1., 1e-10);
+  EXPECT_FALSE(predictor.push(sample(10), out, rate));
+  for (int i=11; i<=54; ++i) EXPECT_TRUE(predictor.push(sample(i), out, rate));
+  EXPECT_FALSE(predictor.push(sample(55), out, rate));
+  EXPECT_FALSE(predictor.push(sample(65), out, rate));
+  EXPECT_FALSE(predictor.push(sample(66), out, rate));
 }

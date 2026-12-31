@@ -1,0 +1,158 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from indoor_graph import apply, inverse
+from map_localizer import transform, Localizer, MapIndex
+from map_session import Session
+from map_store import read_pcd, write_pcd
+from test_indoor_graph import room
+
+
+class Sessions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.target = room()
+        self.source = self.root / 'original'
+        self.g = self.new('slam', '', self.source)
+        self.g.process(4.0, np.eye(4), self.target)
+        self.assertTrue(self.g.save())
+
+    def new(self, mode, source, dest):
+        session = Session(mode, source, dest)
+        if session.graph is not None:
+            self.addCleanup(session.graph.frames.file.close)
+        return session
+
+    def test_global_and_lost(self):
+        # A translated origin and arbitrary yaw are unknown to the estimator.
+        rng = np.random.default_rng(91)
+        boxes = np.vstack(
+            [
+                rng.normal(0, 0.16, (300, 3)) + c
+                for c in [(0.8, 0.2, 0.6), (-1.0, -0.8, 0.55), (-0.3, 0.6, 0.2)]
+            ]
+        )
+        points = np.vstack([self.target, boxes])
+        loc = Localizer(MapIndex(points))
+        expected = transform(1.36, [0.74, -0.7, 0.03])
+        query = apply(inverse(expected), points)
+        for i in range(9):
+            T = loc.update(i * 0.5, transform(i * 0.4, [0.0, 0.0, 0.0]), query)
+        self.assertEqual(loc.status, 'TRACKING')
+        np.testing.assert_allclose(T, expected, atol=0.045)
+        for i in range(3):
+            loc.update(10.0 + i, np.eye(4), np.empty((0, 3)))
+        self.assertEqual(loc.status, 'LOST')
+        self.assertIsNone(loc.C)
+
+    def test_read_only_and_initial_pose(self):
+        s = self.new('localization', self.source, self.root / 'unused')
+        self.assertTrue(s.initialize(np.eye(4)))
+        C, added = s.process(1.0, np.eye(4), self.target)
+        self.assertIsNotNone(C)
+        self.assertFalse(added)
+        self.assertFalse(s.save())
+        self.assertFalse((self.root / 'unused').exists())
+        s.initialize(transform(0.0, [22.0, 0.0, 0.0]))
+        self.assertIsNone(s.process(2.0, np.eye(4), self.target)[0])
+
+    def test_restore_loop_measurements(self):
+        for i, pos in enumerate(
+            list(np.arange(0.55, 7.0, 0.55)) + list(np.arange(6.0, -0.1, -0.55))
+        ):
+            pose = transform(0.0, [pos, 0.0, 0.0])
+            self.g.process(6.0 + 2.0 * i, pose, self.target)
+        self.assertTrue(self.g.graph.loops)
+        self.assertTrue(self.g.save())
+        b = self.new('incremental', self.source, self.root / 'loaded').graph
+        self.assertEqual(b.loops, self.g.graph.loops)
+        self.assertEqual(len(b.frames), len(self.g.graph.frames))
+        np.testing.assert_allclose(b.corrections, self.g.graph.corrections, atol=1.0e-4)
+        self.assertLessEqual(len(b.frames.cache), 8)
+
+    def test_restart_no_implicit_motion_edge(self):
+        base = self.source
+        for k in range(2):
+            dest = self.root / str(k)
+            before = (base / 'graph.json').read_bytes()
+            s = self.new('incremental', base, dest)
+            self.assertFalse(s.save())
+            self.assertIsNone(s.process(0.01, np.eye(4), self.target[:4])[0])
+            self.assertEqual(len(s.graph.frames), k + 1)
+            self.assertTrue(s.initialize(np.eye(4)))
+            pose = transform(0.75, [12.0, 9.0, 0.0])
+            C, added = s.process(0.2, pose, apply(pose, self.target))
+            self.assertTrue(added)
+            np.testing.assert_allclose(C @ pose, np.eye(4), atol=0.01)
+            self.assertTrue(s.save())
+            data = json.loads((dest / 'graph.json').read_text())
+            self.assertEqual(data['sessions'], list(range(k + 2)))
+            self.assertEqual(len(data['fixes']), k + 1)
+            self.assertEqual(before, (base / 'graph.json').read_bytes())
+            self.assertEqual(len(list(dest.glob('snapshot-*'))), 1)
+            base = dest
+
+    def test_legacy_map_retained_and_unmatched_refused(self):
+        old = self.root / 'old'
+        old.mkdir()
+        write_pcd(old / 'optimized.pcd', self.target)
+        s = self.new('incremental', old, self.root / 'next')
+        for k in range(6):
+            s.process(float(k), np.eye(4), self.target[:3])
+        self.assertFalse(s.save())
+        self.assertEqual(len(s.graph.frames), 0)
+        s.initialize(np.eye(4))
+        self.assertTrue(s.process(7.0, np.eye(4), self.target)[1])
+        self.assertTrue(s.save())
+        continued = self.new('incremental', self.root / 'next', self.root / 'new')
+        self.assertEqual(len(continued.graph.frozen), len(self.target))
+
+    def test_loss_recovery_rejects_remote_alias_until_reset(self):
+        loc = Localizer(MapIndex(self.target))
+        loc.initialize(np.eye(4))
+        self.assertIsNotNone(loc.update(0.0, np.eye(4), self.target))
+        for i in range(1, 4):
+            loc.update(float(i), np.eye(4), np.empty((0, 3)))
+        self.assertEqual(loc.status, 'LOST')
+        wrong = transform(0.0, [6.0, 0.0, 0.0])
+        with patch.object(loc.index, 'refine', return_value=None), patch.object(
+            loc.index, 'search', return_value=(wrong, 0.98, 0.42)
+        ) as search:
+            for i in range(4, 10):
+                self.assertIsNone(loc.update(float(i), np.eye(4), self.target))
+            self.assertTrue(search.called)
+            self.assertIsNone(loc.pending)
+        loc.initialize(None)
+        self.assertIsNone(loc.previous)
+
+    def test_snapshot_isolation_and_invalid_files(self):
+        old = (self.source / 'current').resolve()
+        self.g.process(10.0, np.eye(4), self.target)
+        with patch('map_store.write_pcd', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                self.g.save()
+        self.assertEqual(old, (self.source / 'current').resolve())
+        self.assertEqual(
+            len(self.new('incremental', self.source, self.root / 'still_ok').graph.frames), 1
+        )
+        with self.assertRaises(ValueError):
+            self.new('incremental', self.source, self.source)
+        (self.source / 'keyframes.bin').write_bytes(b'')
+        with self.assertRaises(ValueError):
+            self.new('incremental', self.source, self.root / 'broken')
+        (self.source / 'optimized.pcd').write_bytes(b'')
+        with self.assertRaises(ValueError):
+            read_pcd(self.source / 'optimized.pcd')
+
+
+if __name__ == '__main__':
+    unittest.main()

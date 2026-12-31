@@ -144,6 +144,6 @@ install(
 )
 
 install(PROGRAMS scripts/indoor_slam.py DESTINATION lib/${PROJECT_NAME} RENAME indoor_slam)
-install(FILES scripts/indoor_graph.py scripts/indoor_recovery.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/indoor_graph.py scripts/indoor_recovery.py scripts/map_store.py scripts/map_localizer.py scripts/map_session.py DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

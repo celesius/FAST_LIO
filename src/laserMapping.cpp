@@ -36,6 +36,7 @@
 #include "indoor/scan_weight.hpp"
 #include "indoor/horizontal_guard.hpp"
 #include "indoor/outputs.hpp"
+#include "indoor/high_rate.hpp"
 #include "indoor/pose_covariance.hpp"
 #include <mutex>
 #include <math.h>
@@ -974,6 +975,16 @@ public:
             [this](sensor_msgs::msg::Imu::UniquePtr msg) {
                 imu_cbk(std::move(msg), indoor_.get());
             });
+        if (this->declare_parameter<bool>("publish.high_rate_en", false)) {
+            if (time_sync_en)
+                throw std::invalid_argument("High rate odometry requires calibrated IMU time offset");
+            fast_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+            fast_pub_ = create_publisher<nav_msgs::msg::Odometry>("/lio/odometry_200hz", 20);
+            rclcpp::SubscriptionOptions opts;
+            opts.callback_group = fast_group_;
+            fast_imu_ = create_subscription<sensor_msgs::msg::Imu>(imu_topic, 256,
+                [this](sensor_msgs::msg::Imu::ConstSharedPtr m) { high_rate(*m); }, opts);
+        }
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
@@ -1002,6 +1013,31 @@ public:
     }
 
 private:
+    void high_rate(const sensor_msgs::msg::Imu &imu)
+    {
+        const auto &a = imu.linear_acceleration;
+        const auto &w = imu.angular_velocity;
+        const auto stamp = rclcpp::Time(imu.header.stamp).nanoseconds()
+                         - static_cast<int64_t>(std::llround(time_diff_lidar_to_imu * 1e9));
+        indoor::State out;
+        indoor::Vec rate;
+        if (!predictor_.push({stamp, {a.x,a.y,a.z}, {w.x,w.y,w.z}}, out, rate)) return;
+        nav_msgs::msg::Odometry msg;
+        msg.header.stamp = rclcpp::Time(out.stamp);
+        msg.header.frame_id = "camera_init";
+        msg.child_frame_id = "body";
+        auto &p = msg.pose.pose.position;
+        auto &q = msg.pose.pose.orientation;
+        auto &linear = msg.twist.twist.linear;
+        auto &angular = msg.twist.twist.angular;
+        p.x = out.p.x(); p.y = out.p.y(); p.z = out.p.z();
+        q.x = out.q.x(); q.y = out.q.y(); q.z = out.q.z(); q.w = out.q.w();
+        const indoor::Vec v = out.q.conjugate() * out.v;
+        linear.x = v.x(); linear.y = v.y(); linear.z = v.z();
+        angular.x = rate.x(); angular.y = rate.y(); angular.z = rate.z();
+        fast_pub_->publish(msg);
+    }
+
     void timer_callback()
     {
         if(sync_packages(Measures))
@@ -1127,6 +1163,15 @@ private:
             double t_update_end = omp_get_wtime();
 
             /******* Publish odometry *******/
+            if (fast_pub_) {
+                indoor::State scan;
+                scan.stamp = get_ros_time(lidar_end_time).nanoseconds();
+                scan.p = state_point.pos;
+                scan.v = state_point.vel;
+                scan.q = Eigen::Quaterniond(state_point.rot.toRotationMatrix());
+                predictor_.correct(scan, state_point.bg, state_point.ba, state_point.grav.vec,
+                                   p_imu->interval_imu, p_imu->acceleration_scale());
+            }
             publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
 
             /*** add the feature points to map kdtree ***/
@@ -1197,6 +1242,10 @@ private:
 private:
     std::unique_ptr<indoor::Outputs> indoor_;
     indoor::HorizontalGuard guard_;
+    indoor::HighRate predictor_;
+    rclcpp::CallbackGroup::SharedPtr fast_group_;
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr fast_imu_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr fast_pub_;
     Eigen::Vector3d last_position_ = Eigen::Vector3d::Zero();
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body_;
@@ -1229,7 +1278,16 @@ int main(int argc, char** argv)
 
     signal(SIGINT, SigHandle);
 
-    rclcpp::spin(std::make_shared<LaserMappingNode>());
+    {
+        auto node = std::make_shared<LaserMappingNode>();
+        if (node->get_parameter("publish.high_rate_en").as_bool()) {
+            rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+            executor.add_node(node);
+            executor.spin();
+        } else {
+            rclcpp::spin(node);
+        }
+    }
 
     if (rclcpp::ok())
         rclcpp::shutdown();
