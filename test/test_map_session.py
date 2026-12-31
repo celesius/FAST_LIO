@@ -33,6 +33,29 @@ class Sessions(unittest.TestCase):
             self.addCleanup(session.graph.frames.file.close)
         return session
 
+    def test_extended_range_and_preview_snapshot(self):
+        folder = self.root / 'wide'
+        a = self.new('slam', '', folder)
+        g = a.graph
+        g.map_radius = 8.
+        cloud = np.vstack([self.target, self.target + [6., 0., 0.], self.target + [17., 0., 0.]])
+        self.assertTrue(a.process(1., np.eye(4), cloud)[1])
+        v = g.snapshot_view(durable=False)
+        self.addCleanup(v.frames.file.close)
+        pose = transform(0., [1., 0., 0.])
+        self.assertTrue(a.process(2., pose, cloud + [1., 0., 0.])[1])
+        self.assertEqual(len(v.frames), 1)
+        p = v.map_points()
+        self.assertGreater(p[:, 0].max(), 5.15)
+        self.assertLessEqual(p[:, 0].max(), 8.)
+        extended = g.map_points(start=1, prefix=p)
+        np.testing.assert_allclose(extended, g.map_points())
+        self.assertTrue(a.save())
+        restored = self.new('incremental', folder, self.root / 'resumed')
+        self.assertEqual(restored.graph.map_radius, 8.)
+        self.assertEqual(len(restored.graph.frames), 2)
+        self.assertEqual(self.g.graph.map_radius, 5.15)
+
     def test_global_and_lost(self):
         # A translated origin and arbitrary yaw are unknown to the estimator.
         rng = np.random.default_rng(91)

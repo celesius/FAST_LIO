@@ -110,9 +110,12 @@ class Frames:
         self.file.flush()
         os.fsync(self.file.fileno())
 
-    def reader(self):
+    def reader(self, *, durable=True):
         """Open a committed prefix with an independent cursor for the writer thread."""
-        self.sync()
+        if durable:
+            self.sync()
+        else:
+            self.file.flush()
         handle = open(self.file.name, 'rb')
         view = copy(self)
         view.file = handle
@@ -155,6 +158,9 @@ def restore(graph, folder, frame):
         graph.frozen = read_pcd(folder / 'frozen.pcd')
         graph.legacy = json.loads((folder / 'frozen.json').read_text())
     graph.anchor_sigma = float(data['anchor_sigma'])
+    graph.map_radius = float(data.get('map_radius', 5.15))
+    if not 5.15 <= graph.map_radius <= 50.:
+        raise ValueError('Invalid saved map radius')
     n = data['keyframes']
     if not all(len(data[k]) == n for k in ('local', 'optimized', 'stamps', 'blocks')):
         raise ValueError('Inconsistent graph length')
@@ -201,6 +207,7 @@ def save_snapshot(graph, directory, frame, *, prepared=False):
         format='fast-lio2-slam/1',
         frame=frame,
         anchor_sigma=graph.anchor_sigma,
+        map_radius=graph.map_radius,
         keyframes=len(graph.frames),
         trials=graph.trials,
         stamps=graph.stamps,

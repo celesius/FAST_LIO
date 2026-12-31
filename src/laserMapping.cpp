@@ -86,7 +86,7 @@ float DET_RANGE = 300.0f;
 const float MOV_THRESHOLD = 1.5f;
 double time_diff_lidar_to_imu = 0.0;
 
-mutex mtx_buffer;
+mutex mtx_buffer, mtx_outputs;
 condition_variable sig_buffer;
 
 string root_dir = ROOT_DIR;
@@ -99,7 +99,7 @@ double gyr_cov = 0.1, acc_cov = 0.1, b_gyr_cov = 0.0001, b_acc_cov = 0.0001;
 double neighbor_limit_sq = 5., plane_tol_m = .1, huber_delta_m = 0.;
 double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min = 0, fov_deg = 0;
 double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
-int    effct_feat_num = 0, time_log_counter = 0, scan_count = 0, publish_count = 0;
+int    effct_feat_num = 0, time_log_counter = 0, scan_count = 0;
 int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudValidNum = 0, pcd_save_interval = -1, pcd_index = 0;
 bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
@@ -357,21 +357,19 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
 double imu_gap_warning = 0.;
 void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in, indoor::Outputs *outputs)
 {
-    publish_count ++;
     // cout<<"IMU got at: "<<msg_in->header.stamp.toSec()<<endl;
     sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
     
 
     msg->header.stamp = get_ros_time(get_time_sec(msg_in->header.stamp) - time_diff_lidar_to_imu);
-    if (abs(timediff_lidar_wrt_imu) > 0.1 && time_sync_en)
+    std::unique_lock<std::mutex> lock(mtx_buffer);
+    if (time_sync_en && abs(timediff_lidar_wrt_imu) > 0.1)
     {
         msg->header.stamp = \
         rclcpp::Time(timediff_lidar_wrt_imu + get_time_sec(msg_in->header.stamp));
     }
 
     double timestamp = get_time_sec(msg->header.stamp);
-
-    mtx_buffer.lock();
 
     if (imu_gap_warning > 0. && last_timestamp_imu > 0. && timestamp - last_timestamp_imu > imu_gap_warning)
         std::cerr << "IMU gap " << timestamp - last_timestamp_imu << " s at " << timestamp << std::endl;
@@ -384,15 +382,19 @@ void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in, indoor::Outputs *out
     last_timestamp_imu = timestamp;
 
     imu_buffer.push_back(msg);
-    mtx_buffer.unlock();
+    lock.unlock();
     sig_buffer.notify_all();
-    if (outputs) outputs->imu(*msg);
+    if (outputs) {
+        std::lock_guard<std::mutex> output_lock(mtx_outputs);
+        outputs->imu(*msg);
+    }
 }
 
 double lidar_mean_scantime = 0.0;
 int    scan_num = 0;
 bool sync_packages(MeasureGroup &meas)
 {
+    std::lock_guard<std::mutex> lock(mtx_buffer);
     if (lidar_buffer.empty() || imu_buffer.empty()) {
         return false;
     }
@@ -525,8 +527,10 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
         laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
         laserCloudmsg.header.frame_id = "camera_init";
         pubLaserCloudFull->publish(laserCloudmsg);
-        if (outputs) outputs->scan(odomAftMapped, laserCloudmsg);
-        publish_count -= PUBFRAME_PERIOD;
+        if (outputs) {
+            std::lock_guard<std::mutex> output_lock(mtx_outputs);
+            outputs->scan(odomAftMapped, laserCloudmsg);
+        }
     }
 
     /**************** save map ****************/
@@ -578,7 +582,6 @@ void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shared
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
     laserCloudmsg.header.frame_id = "body";
     pubLaserCloudFull_body->publish(laserCloudmsg);
-    publish_count -= PUBFRAME_PERIOD;
 }
 
 void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect)
@@ -912,6 +915,14 @@ public:
         imu_gap_warning = this->declare_parameter<double>("mapping.imu_gap_warning_s", 0.);
         p_imu->settle_time = this->declare_parameter<double>("mapping.settle_time", 0.);
         p_imu->stationary_window = this->declare_parameter<double>("mapping.stationary_window", 0.);
+        p_imu->moving_start = this->declare_parameter<bool>("mapping.moving_start", false);
+        const auto velocity = this->declare_parameter<std::vector<double>>(
+            "mapping.initial_velocity", {0., 0., 0.});
+        if (velocity.size() != 3 || (p_imu->moving_start && p_imu->stationary_window > 0.))
+            throw std::invalid_argument("Moving start needs a 3D velocity and no stationary window");
+        p_imu->initial_velocity = Eigen::Map<const V3D>(velocity.data());
+        if (!p_imu->initial_velocity.allFinite())
+            throw std::invalid_argument("Non-finite initial velocity");
         p_imu->initial_acc_bias_std = this->declare_parameter<double>("mapping.initial_acc_bias_std", std::sqrt(.001));
         p_imu->initial_gyro_bias_std = this->declare_parameter<double>("mapping.initial_gyro_bias_std", .01);
         const double radius = this->declare_parameter<double>("mapping.neighbor_radius_m", std::sqrt(5.));
@@ -971,10 +982,18 @@ public:
                 throw std::invalid_argument("indoor.enabled requires publish.scan_publish_en");
             indoor_ = indoor::make_outputs(*this);
         }
+        // Dense scans can monopolize the default callback group long enough
+        // to overflow the IMU subscription. Keep integration in scan order,
+        // but allow the executor to drain IMU messages during scan matching.
+        rclcpp::SubscriptionOptions imu_options;
+        if (this->declare_parameter<bool>("mapping.concurrent_imu", false)) {
+            imu_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+            imu_options.callback_group = imu_group_;
+        }
         sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 256,
             [this](sensor_msgs::msg::Imu::UniquePtr msg) {
                 imu_cbk(std::move(msg), indoor_.get());
-            });
+            }, imu_options);
         if (this->declare_parameter<bool>("publish.high_rate_en", false)) {
             if (time_sync_en)
                 throw std::invalid_argument("High rate odometry requires calibrated IMU time offset");
@@ -1243,7 +1262,7 @@ private:
     std::unique_ptr<indoor::Outputs> indoor_;
     indoor::HorizontalGuard guard_;
     indoor::HighRate predictor_;
-    rclcpp::CallbackGroup::SharedPtr fast_group_;
+    rclcpp::CallbackGroup::SharedPtr imu_group_, fast_group_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr fast_imu_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr fast_pub_;
     Eigen::Vector3d last_position_ = Eigen::Vector3d::Zero();
@@ -1280,8 +1299,10 @@ int main(int argc, char** argv)
 
     {
         auto node = std::make_shared<LaserMappingNode>();
-        if (node->get_parameter("publish.high_rate_en").as_bool()) {
-            rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+        const size_t threads = 1 + node->get_parameter("publish.high_rate_en").as_bool()
+                                 + node->get_parameter("mapping.concurrent_imu").as_bool();
+        if (threads > 1) {
+            rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), threads);
             executor.add_node(node);
             executor.spin();
         } else {

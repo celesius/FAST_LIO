@@ -1,0 +1,102 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Background Color: 14; 24; 38
+    Fixed Frame: slam_map
+    Frame Rate: 24
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid 10 m
+      Plane Cell Count: 32
+      Cell Size: 10
+      Color: 71; 95; 116
+      Alpha: 0.28
+      Enabled: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Live LiDAR
+      Enabled: true
+      Topic:
+        Value: /planar/cloud
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Depth: 2
+      Color Transformer: FlatColor
+      Color: 255; 155; 76
+      Axis: Z
+      Autocompute Value Bounds: false
+      Min Value: -2
+      Max Value: 6
+      Style: Points
+      Size (Pixels): 2
+      Decay Time: 0.4
+      Position Transformer: XYZ
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Accumulated SLAM map
+      Decay Time: 0
+      Enabled: true
+      Topic:
+        Value: /slam/map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        Depth: 1
+      Color Transformer: AxisColor
+      Axis: Z
+      Autocompute Value Bounds: false
+      Min Value: -2
+      Max Value: 6
+      Style: Points
+      Size (Pixels): 2
+      Position Transformer: XYZ
+    - Class: rviz_default_plugins/Path
+      Name: SLAM keyframes
+      Enabled: true
+      Topic:
+        Value: /slam/path
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        Depth: 1
+      Color: 255; 184; 70
+      Line Style: Billboards
+      Line Width: 0.18
+      Buffer Length: 1
+    - Class: rviz_default_plugins/Odometry
+      Name: LIO and graph pose
+      Enabled: true
+      Topic:
+        Value: /slam/odometry
+        Reliability Policy: Best Effort
+        Depth: 2
+      Keep: 1
+      Shape:
+        Value: Arrow
+        Color: 255; 80; 42
+        Shaft Length: 3
+        Shaft Radius: 0.4
+        Head Length: 1
+        Head Radius: 0.6
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Target Frame: <Fixed Frame>
+      Distance: 110
+      Pitch: 1.26
+      Yaw: 4.71
+      Focal Point:
+        X: 30
+        Y: 12
+        Z: 0
+Window Geometry:
+  Width: 1390
+  Height: 1280
+  X: 12
+  Y: 65

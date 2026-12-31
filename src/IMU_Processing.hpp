@@ -46,6 +46,8 @@ class ImuProcess
   double initial_gyro_bias_std = 0.01;
   double initial_position_std = 1.;
   double initial_velocity_std = 1.;
+  bool moving_start = false;
+  V3D initial_velocity = V3D::Zero();
   double initial_gravity_tilt_std = std::sqrt(.00001);
   double initial_rotation_std = 1.;
   double still_since = -1., first_sample = -1., previous_sample = -1.;
@@ -235,6 +237,11 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
   
   //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
   init_state.bg  = mean_gyr;
+  if (moving_start) {
+    // On a rolling start, measured angular velocity includes the real turn.
+    init_state.bg.setZero();
+    init_state.vel = initial_velocity;
+  }
   init_state.offset_T_L_I = Lidar_T_wrt_IMU;
   init_state.offset_R_L_I = Lidar_R_wrt_IMU;
   kf_state.change_x(init_state);

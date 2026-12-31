@@ -63,6 +63,7 @@ def nodes(context):
                         map_dir=source,
                         output_dir=str(output),
                         anchor_sigma=float(arg('anchor_sigma')),
+                        keyframe_radius=float(arg('keyframe_radius')),
                         tracking_period=float(arg('tracking_period')),
                         submap_window=int(arg('submap_window')),
                         coast_max_s=float(arg('coast_max_s')),
@@ -90,6 +91,7 @@ def generate_launch_description():
             DeclareLaunchArgument('high_rate', default_value='true'),
             DeclareLaunchArgument('save_on_loop', default_value='true'),
             DeclareLaunchArgument('anchor_sigma', default_value='0.35'),
+            DeclareLaunchArgument('keyframe_radius', default_value='5.15'),
             DeclareLaunchArgument('tracking_period', default_value='0.45'),
             DeclareLaunchArgument('submap_window', default_value='14'),
             DeclareLaunchArgument(

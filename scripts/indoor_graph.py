@@ -149,6 +149,7 @@ class Backend:
         if not np.isfinite(anchor_sigma) or anchor_sigma < 0:
             raise ValueError('anchor_sigma must be finite and nonnegative')
         self.anchor_sigma = anchor_sigma
+        self.map_radius = 5.15
         self.poses, self.frames, self.stamps, self.paths = [], Frames(directory), [], []
         self.descriptors, self.sessions, self.fixes = [], [], {}
         self.frozen = self.legacy = None
@@ -185,7 +186,12 @@ class Backend:
                 return False
         if not replay:
             cloud = cloud[np.isfinite(cloud).all(1)]
-            cloud = cloud[np.linalg.norm(cloud - xyz, axis=1) < 5.15]
+            ranges = np.linalg.norm(cloud - xyz, axis=1)
+            near = cloud[ranges < 5.15]
+            far = cloud[(ranges >= 5.15) & (ranges < self.map_radius)]
+            cloud = near
+            if len(far):
+                cloud = np.vstack([near, voxel(far, .30)])
             if len(cloud) < 80:
                 return False
             cloud = voxel(cloud, .075)
@@ -249,14 +255,14 @@ class Backend:
         self.corrections = [result.atPose3(k).matrix() @ inverse(p)
                             for k, p in enumerate(self.poses)]
 
-    def snapshot_view(self):
+    def snapshot_view(self, *, durable=True):
         """Freeze append-only metadata after a loop. Never use iSAM2 off-thread."""
         view = copy(self)
         view.solver = view.descriptors = view.paths = None
         for field in ('poses', 'stamps', 'sessions', 'fixes', 'loops', 'corrections'):
             # Existing entries are immutable. refresh() replaces the full list.
             setattr(view, field, getattr(self, field).copy())
-        view.frames = self.frames.reader()
+        view.frames = self.frames.reader(durable=durable)
         return view
 
     def find_loop(self, i):
@@ -305,10 +311,14 @@ class Backend:
             return j, T, score, overlap, error
         return None
 
-    def map_points(self, resolution=.08):
+    def map_points(self, resolution=.08, *, start=0, prefix=None):
+        if self.map_radius > 5.15:
+            resolution = max(resolution, .20)
         result = self.frozen if self.frozen is not None else np.empty((0,3), np.float32)
+        if prefix is not None:
+            result = prefix
         # Peak allocation is a voxel map plus one chunk, not every historical return.
-        for lo in range(0, len(self.frames), 32):
+        for lo in range(start, len(self.frames), 32):
             batch = [apply(self.corrections[k], self.frames[k]).astype(np.float32)
                      for k in range(lo, min(lo+32, len(self.frames)))]
             result = voxel(np.vstack([result] + batch), resolution)

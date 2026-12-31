@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """ROS 2 backend. Consumes registered clouds, never commands the robot."""
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 import json
 import signal
 import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from nav_msgs.msg import Odometry, Path as PathMsg
 from sensor_msgs.msg import PointCloud2, PointField
@@ -56,22 +57,32 @@ class IndoorSlam(Node):
             self.declare_parameter('coast_max_s', 20.).value,
             self.declare_parameter('coast_max_m', 7.).value)
         self.graph = self.session.graph
+        radius = self.declare_parameter('keyframe_radius', 5.15).value
+        if not 5.15 <= radius <= 50.:
+            raise ValueError('keyframe_radius must be in [5.15, 50] m')
+        if self.graph and not self.graph.poses:
+            self.graph.map_radius = radius
         self.auto_save = self.declare_parameter('save_on_loop', True).value
         self.status = self.create_publisher(String, 'slam/status', 10)
         self.create_subscription(PoseWithCovarianceStamped, 'initialpose', self.initial, 1)
         self.create_service(Trigger, 'slam/relocalize', self.relocalize)
         self.last_state = None
-        self.map_subs = 0
+        self.map_subs = self.path_subs = 0
         self.wall_scan = None
         self.create_timer(.8, self.monitor)
         self.parent = None
         self.pending = {}
         self.last_stamp = -1
-        self.last_map = -1e15
+        self.preview = ThreadPoolExecutor(max_workers=1, thread_name_prefix='map-preview')
+        self.preview_job = self.preview_version = self.preview_points = None
+        self.preview_count = 0
+        self.create_timer(.25, self.update_preview)
+        self.next_preview = 0.
         self.tf = TransformBroadcaster(self)
         self.odom = self.create_publisher(Odometry, 'slam/odometry', 10)
-        self.map = self.create_publisher(PointCloud2, 'slam/map', 1)
-        self.path = self.create_publisher(PathMsg, 'slam/path', 1)
+        retained = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.map = self.create_publisher(PointCloud2, 'slam/map', retained)
+        self.path = self.create_publisher(PathMsg, 'slam/path', retained)
         self.count = self.create_publisher(Int32, 'slam/loops', 1)
         self.create_subscription(Odometry, 'planar/odometry', self.receive, qos_profile_sensor_data)
         self.create_subscription(PointCloud2, 'planar/cloud', self.receive, qos_profile_sensor_data)
@@ -123,13 +134,57 @@ class IndoorSlam(Node):
         self.check_save()
         self.report()
         count = self.map.get_subscription_count()
-        if count > self.map_subs and self.session.localizer:
+        if count > self.map_subs and self.session.localizer and self.session.base is None:
             header = Header(frame_id=self.frame)
             self.publish_map(header)
         self.map_subs = count
+        paths = self.path.get_subscription_count()
+        if (paths > self.path_subs and self.graph and self.graph.poses and
+                (self.session.localizer is None or self.session.base is not None)):
+            self.publish_path(Header(frame_id=self.frame))
+        self.path_subs = paths
 
-    def publish_map(self, header):
-        pts = self.session.points()
+    @staticmethod
+    def render(view, count, prefix):
+        try:
+            return view.map_points(start=count, prefix=prefix)
+        finally:
+            view.frames.file.close()
+
+    def update_preview(self):
+        # Corrections are append-only until refresh() replaces the entire list.
+        # Never show a stale partial update after a graph optimization.
+        g = self.graph
+        if not g or not g.poses or (self.session.localizer and self.session.base is None):
+            return
+        if self.preview_job is not None:
+            if not self.preview_job.done():
+                return
+            job, self.preview_job = self.preview_job, None
+            version, n, stamp = self.rendering
+            try:
+                points = job.result()
+            except (OSError, ValueError) as exc:
+                self.get_logger().error(f'Map preview failed: {exc}')
+                return
+            if version is g.corrections:
+                self.preview_version, self.preview_count, self.preview_points = version, n, points
+                header = Header(frame_id=self.frame, stamp=rclpy.time.Time(nanoseconds=stamp).to_msg())
+                self.publish_map(header, points)
+        if not self.map.get_subscription_count():
+            return
+        same = self.preview_version is g.corrections
+        if same and (len(g.poses) == self.preview_count or time.monotonic() < self.next_preview):
+            return
+        self.rendering = g.corrections, len(g.poses), self.last_stamp
+        self.preview_job = self.preview.submit(
+            self.render, g.snapshot_view(durable=False),
+            self.preview_count if same else 0, self.preview_points if same else None)
+        self.next_preview = time.monotonic() + 1.5
+
+    def publish_map(self, header, pts=None):
+        if pts is None:
+            pts = self.session.points()
         cloud = PointCloud2(header=header, height=1, width=len(pts), is_dense=True,
                             point_step=12, row_step=len(pts)*12)
         cloud.fields = [PointField(name=k, offset=i*4, datatype=7, count=1)
@@ -199,10 +254,6 @@ class IndoorSlam(Node):
                 self.get_logger().info('LOOP ' + json.dumps(graph.loops[-1]))
                 if self.auto_save:
                     self.check_save(start=True)
-        if (graph is not None and self.map.get_subscription_count() and
-                (t-self.last_map >= 6. or len(graph.loops) > old)):
-            self.publish_map(tf.header)
-            self.last_map = t
 
     def publish_path(self, header):
         graph = self.graph
@@ -251,6 +302,7 @@ def main():
         while not stopping and rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.2)
     finally:
+        node.preview.shutdown()
         node.safe_save()
         node.session.close()
         node.destroy_node()
