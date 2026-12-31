@@ -200,6 +200,7 @@ class Localizer:
         self.verified = False
 
     def initialize(self, map_body):
+        self.verified = False
         self.C = self.previous = self.pending = None
         self.hint = map_body
         self.vote = None

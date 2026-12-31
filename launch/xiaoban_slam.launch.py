@@ -65,6 +65,8 @@ def nodes(context):
                         anchor_sigma=float(arg('anchor_sigma')),
                         tracking_period=float(arg('tracking_period')),
                         submap_window=int(arg('submap_window')),
+                        coast_max_s=float(arg('coast_max_s')),
+                        coast_max_m=float(arg('coast_max_m')),
                         save_on_loop=flag('save_on_loop'),
                     )
                 ],
@@ -90,6 +92,14 @@ def generate_launch_description():
             DeclareLaunchArgument('anchor_sigma', default_value='0.35'),
             DeclareLaunchArgument('tracking_period', default_value='0.45'),
             DeclareLaunchArgument('submap_window', default_value='14'),
+            DeclareLaunchArgument(
+                'coast_max_s', default_value='20.0',
+                description='Localization only. Maximum seconds since last verified map fix, 0 disables coasting.',
+            ),
+            DeclareLaunchArgument(
+                'coast_max_m', default_value='7.0',
+                description='Localization only. Maximum cumulative LIO path since last fix, 0 disables coasting.',
+            ),
             DeclareLaunchArgument(
                 'with_slam',
                 default_value='true',

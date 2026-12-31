@@ -1,0 +1,22 @@
+{
+  "global_count": 1049,
+  "startup": 25,
+  "predicted": 160,
+  "post_init_missing": 0,
+  "max_dt": 0.1,
+  "bad": 0,
+  "segments": [
+    {
+      "start_s": 76.6944,
+      "end_s": 92.5944,
+      "predicted": 160,
+      "path_m": 5.607,
+      "rmse_cm": 11.029,
+      "max_cm": 14.65,
+      "max_yaw_deg": 0.372,
+      "recovery_s": 92.6944,
+      "correction_cm": 5.205,
+      "yaw_correction_deg": 0.843
+    }
+  ]
+}

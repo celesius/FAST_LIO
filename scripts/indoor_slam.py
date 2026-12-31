@@ -52,7 +52,9 @@ class IndoorSlam(Node):
             self.declare_parameter('output_dir', 'slam_result').value,
             self.frame, self.declare_parameter('anchor_sigma', 0.).value,
             self.declare_parameter('tracking_period', .45).value,
-            self.declare_parameter('submap_window', 14).value)
+            self.declare_parameter('submap_window', 14).value,
+            self.declare_parameter('coast_max_s', 20.).value,
+            self.declare_parameter('coast_max_m', 7.).value)
         self.graph = self.session.graph
         self.auto_save = self.declare_parameter('save_on_loop', True).value
         self.status = self.create_publisher(String, 'slam/status', 10)
@@ -83,11 +85,17 @@ class IndoorSlam(Node):
             pose = matrix(msg.pose.pose)
             if not np.isfinite(pose).all() or not self.session.initialize(pose):
                 self.get_logger().warn('Initial pose ignored in current mode')
+            else:
+                self.pending.clear()
+                self.report()
         except ValueError as exc:
             self.get_logger().warn(str(exc))
 
     def relocalize(self, req, res):
         res.success = self.session.initialize(None)
+        if res.success:
+            self.pending.clear()
+            self.report()
         res.message = 'Searching' if res.success else 'Restart the mapping session to change its origin'
         return res
 
@@ -102,6 +110,12 @@ class IndoorSlam(Node):
                    searches=loc.searches if loc else 0,
                    keyframes=len(self.graph.poses) if self.graph else 0,
                    loops=len(self.graph.loops) if self.graph else 0)
+        bridge = self.session.bridge
+        if bridge:
+            msg.update(stamp_ns=self.last_stamp, map_state=bridge.map_state,
+                       source={'TRACKING': 'MAP_LIO', 'COASTING': 'LIO'}.get(state, 'NONE'),
+                       map_age_s=None if bridge.age is None else round(bridge.age, 3),
+                       lio_distance_m=round(bridge.distance, 3), stop_reason=bridge.reason)
         self.status.publish(String(data=json.dumps(msg)))
         self.last_state = state
 
@@ -128,6 +142,13 @@ class IndoorSlam(Node):
         key = stamp.sec * 1000000000 + stamp.nanosec
         if key <= self.last_stamp:
             return
+        if self.session.bridge and isinstance(msg, Odometry):
+            # If a cloud did not arrive by the next odometry sample, process
+            # that pose once, without reusing an old scan or waiting indefinitely.
+            for older in sorted(k for k in self.pending if k < key):
+                previous = self.pending.pop(older).get(Odometry)
+                if previous is not None:
+                    self.process(older, previous, None)
         slot = self.pending.setdefault(key, {})
         slot[type(msg)] = msg
         while len(self.pending) > 32:
@@ -135,25 +156,34 @@ class IndoorSlam(Node):
         if len(slot) < 2:
             return
         del self.pending[key]
-        od, scan = slot[Odometry], slot[PointCloud2]
+        self.process(key, slot[Odometry], slot[PointCloud2])
+
+    def process(self, key, od, scan):
         if self.parent is None:
             self.parent = od.header.frame_id
         if (not self.parent or self.parent == self.frame or
-                od.header.frame_id != self.parent or scan.header.frame_id != self.parent):
+                od.header.frame_id != self.parent or
+                (scan is not None and scan.header.frame_id != self.parent)):
             raise ValueError('Registered scan and odometry need a common continuous frame distinct from global_frame')
         self.last_stamp = key
         self.wall_scan = time.monotonic()
         t = key * 1e-9
-        T = matrix(od.pose.pose)
+        try:
+            T = matrix(od.pose.pose)
+        except ValueError:
+            if not self.session.bridge:
+                raise
+            # Invalid quaternion. Drop the trusted transform before the next scan.
+            T = np.full((4, 4), np.nan)
         graph = self.graph
         old = len(graph.loops) if graph else 0
-        C, added = self.session.process(t, T, xyz(scan))
+        C, added = self.session.process(t, T, None if scan is None else xyz(scan))
         if self.session.status != self.last_state:
             self.report()
         if C is None:
             return
         tf = TransformStamped()
-        tf.header.stamp, tf.header.frame_id, tf.child_frame_id = stamp, self.frame, self.parent
+        tf.header.stamp, tf.header.frame_id, tf.child_frame_id = od.header.stamp, self.frame, self.parent
         fill(C, tf.transform.translation, tf.transform.rotation)
         self.tf.sendTransform(tf)
         out = Odometry()

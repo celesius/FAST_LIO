@@ -16,6 +16,83 @@ def write_view(view, directory, frame):
         view.frames.file.close()
 
 
+class LioBridge:
+    """Read-only localization output policy. Never feed predictions to the matcher."""
+
+    def __init__(self, max_s, max_m):
+        if not np.isfinite([max_s, max_m]).all() or min(max_s, max_m) < 0:
+            raise ValueError('Coasting limits must be finite and nonnegative')
+        self.max_s, self.max_m = max_s, max_m
+        self.reset()
+
+    def reset(self):
+        self.anchor = self.fixed_at = None
+        self.last_t = self.last_pose = None
+        self.distance = 0.0
+        self.reason = None
+        self.state = self.map_state = 'SEARCHING'
+
+    @property
+    def age(self):
+        return None if self.fixed_at is None else self.last_t - self.fixed_at
+
+    def discontinuity(self, t, pose):
+        if not np.isfinite(t) or not np.isfinite(pose).all():
+            return 'INVALID_LIO'
+        if self.last_pose is None:
+            return None
+        dt = t - self.last_t
+        if not 0 < dt <= 0.25:
+            return 'LIO_GAP'
+        step = np.linalg.norm(pose[:3, 3] - self.last_pose[:3, 3])
+        rot = self.last_pose[:3, :3].T @ pose[:3, :3]
+        # Xiaoban scan-to-scan envelope, with tolerance for small EKF corrections.
+        if step > 0.03 + 1.5 * dt or np.trace(rot) < 1 + 2 * np.cos(0.05 + 3.5 * dt):
+            return 'LIO_JUMP'
+        if self.anchor is not None:
+            self.distance += float(step)
+        return None
+
+    def update(self, loc, t, pose, cloud):
+        fault = self.discontinuity(t, pose)
+        if fault:
+            # A reset of the continuous frame invalidates the matcher seeds as well.
+            loc.initialize(None)
+            self.reset()
+            self.state, self.reason = 'LOST', fault
+            return None
+        self.last_t, self.last_pose = t, pose.copy()
+        if cloud is None:
+            loc.verified = False
+            self.map_state = 'NO_CLOUD'
+        else:
+            C = loc.update(t, pose, cloud)
+            self.map_state = loc.status
+            if loc.verified and loc.status == 'TRACKING':
+                self.anchor, self.fixed_at = C.copy(), t
+                self.distance = 0.0
+                self.state, self.reason = 'TRACKING', None
+                return C
+            if self.state == 'TRACKING' and loc.status == 'TRACKING':
+                # Ordinary scans between scheduled matcher updates.
+                return C
+        if self.anchor is None:
+            self.state = loc.status
+            return None
+        if not self.max_s or not self.max_m:
+            self.reason = 'DISABLED'
+        elif self.age > self.max_s:
+            self.reason = 'TIME_LIMIT'
+        elif self.distance > self.max_m:
+            self.reason = 'DISTANCE_LIMIT'
+        else:
+            # The publisher computes C_fix @ L_now. C_fix = X_fix @ inverse(L_fix).
+            self.state, self.reason = 'COASTING', None
+            return self.anchor
+        self.state = 'LOST'
+        return None
+
+
 class Session:
     def __init__(
         self,
@@ -26,6 +103,8 @@ class Session:
         anchor_sigma=0.0,
         tracking_period=0.45,
         submap_window=14,
+        coast_max_s=20.0,
+        coast_max_m=7.0,
     ):
         if mode not in ('slam', 'localization', 'incremental'):
             raise ValueError('Bad backend mode')
@@ -36,6 +115,7 @@ class Session:
         if mode == 'slam' and source:
             raise ValueError('Use incremental or localization with map_dir')
         self.mode = mode
+        self.bridge = LioBridge(coast_max_s, coast_max_m) if mode == 'localization' else None
         self.frame = frame
         self.directory = Path(output).expanduser().resolve()
         self.base = None
@@ -66,18 +146,22 @@ class Session:
         if self.localizer is None or self.base is not None:
             return False
         self.localizer.initialize(pose)
+        if self.bridge:
+            self.bridge.reset()
         self.status = 'SEARCHING'
         return True
 
     def process(self, t, pose, cloud):
+        if self.bridge:
+            C = self.bridge.update(self.localizer, t, pose, cloud)
+            self.status = self.bridge.state
+            return C, False
         fix = None
         start = False
         if self.localizer is not None:
             loc = self.localizer
             C = loc.update(t, pose, cloud)
             self.status = loc.status
-            if self.mode == 'localization':
-                return (C if loc.status == 'TRACKING' else None), False
             if self.base is None:
                 if C is None or not loc.verified:
                     return None, False

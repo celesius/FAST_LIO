@@ -66,6 +66,82 @@ class Sessions(unittest.TestCase):
         s.initialize(transform(0.0, [22.0, 0.0, 0.0]))
         self.assertIsNone(s.process(2.0, np.eye(4), self.target)[0])
 
+    def located(self, **limits):
+        s = Session('localization', self.source, self.root / 'unused', **limits)
+        s.initialize(np.eye(4))
+        C, added = s.process(0.0, np.eye(4), self.target)
+        self.assertFalse(added)
+        self.assertIsNotNone(C)
+        self.assertEqual(s.status, 'TRACKING')
+        return s
+
+    def test_coast_moving_frame_and_recovery(self):
+        s = Session('localization', self.source, self.root / 'unused')
+        origin = transform(1.5, [3., 1., 0.])
+        s.initialize(np.eye(4))
+        C, _ = s.process(0., origin, apply(origin, self.target))
+        for i in range(1, 32):
+            step = transform(i * .04, [i * .015, -.01, .01])
+            pose = origin @ step
+            estimate, added = s.process(.1 * i, pose, self.target[:0])
+            self.assertFalse(added)
+            np.testing.assert_allclose(estimate, C)
+            np.testing.assert_allclose(estimate @ pose, step, atol=.01)
+            if i >= 5:
+                self.assertEqual(s.status, 'COASTING')
+                self.assertFalse(s.localizer.verified)
+        self.assertAlmostEqual(s.bridge.age, 3.1)
+        self.assertGreater(s.bridge.distance, .4)
+        self.assertFalse(s.save())
+        for i in range(32, 61):
+            s.process(.1 * i, pose, apply(origin, self.target))
+            if s.status == 'TRACKING':
+                break
+        self.assertEqual(s.status, 'TRACKING')
+        self.assertEqual(s.bridge.age, 0.)
+        self.assertEqual(s.bridge.distance, 0.)
+
+    def test_coast_limits_do_not_reset_on_skipped_updates(self):
+        s = self.located(coast_max_s=.6)
+        for i in range(1, 10):
+            C, _ = s.process(i / 10., np.eye(4), None)
+            self.assertEqual(C is not None, i <= 6)
+        self.assertEqual(s.bridge.reason, 'TIME_LIMIT')
+        s = self.located(coast_max_m=.10)
+        for i in range(1, 5):
+            C, _ = s.process(i / 10., transform(0, [.03 * (i % 2), 0, 0]), None)
+        self.assertIsNone(C)
+        self.assertEqual(s.bridge.reason, 'DISTANCE_LIMIT')
+        self.assertAlmostEqual(s.bridge.distance, .12)
+        for params in [dict(coast_max_s=0), dict(coast_max_m=0)]:
+            s = self.located(**params)
+            self.assertIsNone(s.process(.1, np.eye(4), None)[0])
+
+    def test_coast_requires_anchor_and_continuous_lio(self):
+        for t, pose, fault in [
+            (.4, np.eye(4), 'LIO_GAP'), (0., np.eye(4), 'LIO_GAP'),
+            (.1, transform(0., [.5, 0., 0.]), 'LIO_JUMP'),
+            (.1, transform(1., [0., 0., 0.]), 'LIO_JUMP'),
+            (.1, np.full((4, 4), np.nan), 'INVALID_LIO'),
+        ]:
+            s = self.located()
+            self.assertIsNone(s.process(t, pose, None)[0])
+            self.assertIsNone(s.localizer.previous)
+            self.assertEqual(s.bridge.reason, fault)
+            self.assertIsNone(s.process(.5, np.eye(4), None)[0])
+        s = self.located()
+        self.assertTrue(s.initialize(None))
+        self.assertIsNone(s.process(.1, np.eye(4), None)[0])
+        self.assertIsNone(s.bridge.age)
+
+    def test_bridge_is_localization_only(self):
+        self.assertIsNone(self.g.bridge)
+        s = self.new('incremental', self.source, self.root / 'other')
+        self.assertIsNone(s.bridge)
+        for v in (-1.0, np.inf, np.nan):
+            with self.assertRaises(ValueError):
+                self.located(coast_max_s=v)
+
     def test_restore_loop_measurements(self):
         for i, pos in enumerate(
             list(np.arange(0.55, 7.0, 0.55)) + list(np.arange(6.0, -0.1, -0.55))
