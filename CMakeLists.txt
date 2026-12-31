@@ -117,8 +117,13 @@ endif()
 
 ament_target_dependencies(fastlio_mapping ${dependencies})
 
+add_library(indoor_outputs STATIC src/indoor/outputs.cpp)
+target_link_libraries(indoor_outputs Eigen3::Eigen)
+ament_target_dependencies(indoor_outputs rclcpp nav_msgs sensor_msgs std_msgs)
+target_link_libraries(fastlio_mapping indoor_outputs)
+
 add_executable(indoor_lio src/indoor/node.cpp)
-target_link_libraries(indoor_lio Eigen3::Eigen)
+target_link_libraries(indoor_lio indoor_outputs)
 ament_target_dependencies(indoor_lio rclcpp nav_msgs sensor_msgs std_msgs)
 
 if(BUILD_TESTING)

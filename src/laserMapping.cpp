@@ -34,6 +34,9 @@
 // POSSIBILITY OF SUCH DAMAGE.
 #include <omp.h>
 #include "indoor/scan_weight.hpp"
+#include "indoor/horizontal_guard.hpp"
+#include "indoor/outputs.hpp"
+#include "indoor/pose_covariance.hpp"
 #include <mutex>
 #include <math.h>
 #include <thread>
@@ -351,7 +354,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
 }
 
 double imu_gap_warning = 0.;
-void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
+void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in, indoor::Outputs *outputs)
 {
     publish_count ++;
     // cout<<"IMU got at: "<<msg_in->header.stamp.toSec()<<endl;
@@ -382,6 +385,7 @@ void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
     imu_buffer.push_back(msg);
     mtx_buffer.unlock();
     sig_buffer.notify_all();
+    if (outputs) outputs->imu(*msg);
 }
 
 double lidar_mean_scantime = 0.0;
@@ -498,7 +502,8 @@ void map_incremental()
 
 PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI());
 PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
-void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
+void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull,
+                         indoor::Outputs *outputs)
 {
     if(scan_pub_en)
     {
@@ -519,6 +524,7 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
         laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
         laserCloudmsg.header.frame_id = "camera_init";
         pubLaserCloudFull->publish(laserCloudmsg);
+        if (outputs) outputs->scan(odomAftMapped, laserCloudmsg);
         publish_count -= PUBFRAME_PERIOD;
     }
 
@@ -643,19 +649,12 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     odomAftMapped.child_frame_id = "body";
     odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
     set_posestamp(odomAftMapped.pose);
+    const auto pose_cov = indoor::parent_pose_covariance(
+        kf.get_P().topLeftCorner<6, 6>(), state_point.rot.toRotationMatrix());
+    for (int i = 0; i < 6; ++i)
+        for (int j = 0; j < 6; ++j)
+            odomAftMapped.pose.covariance[6 * i + j] = pose_cov(i, j);
     pubOdomAftMapped->publish(odomAftMapped);
-    auto P = kf.get_P();
-    for (int i = 0; i < 6; i ++)
-    {
-        int k = i < 3 ? i + 3 : i - 3;
-        odomAftMapped.pose.covariance[i*6 + 0] = P(k, 3);
-        odomAftMapped.pose.covariance[i*6 + 1] = P(k, 4);
-        odomAftMapped.pose.covariance[i*6 + 2] = P(k, 5);
-        odomAftMapped.pose.covariance[i*6 + 3] = P(k, 0);
-        odomAftMapped.pose.covariance[i*6 + 4] = P(k, 1);
-        odomAftMapped.pose.covariance[i*6 + 5] = P(k, 2);
-    }
-
     geometry_msgs::msg::TransformStamped trans;
     trans.header.frame_id = "camera_init";
     trans.child_frame_id = "body";
@@ -962,7 +961,19 @@ public:
         {
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
         }
-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 256, imu_cbk);
+        guard_ = indoor::HorizontalGuard(
+            this->declare_parameter<double>("mapping.horizontal_speed_limit_mps", 0.));
+        if (guard_.enabled() && !p_imu->interval_imu)
+            throw std::invalid_argument("Horizontal jump guard requires mapping.interval_imu");
+        if (this->declare_parameter<bool>("indoor.enabled", false)) {
+            if (!scan_pub_en)
+                throw std::invalid_argument("indoor.enabled requires publish.scan_publish_en");
+            indoor_ = indoor::make_outputs(*this);
+        }
+        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 256,
+            [this](sensor_msgs::msg::Imu::UniquePtr msg) {
+                imu_cbk(std::move(msg), indoor_.get());
+            });
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
@@ -1085,7 +1096,26 @@ private:
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
-            kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            if (guard_.enabled()) {
+                // state_point is the bias-corrected, scan-end IMU prediction.
+                // Reject the entire laser update, including its covariance and
+                // map insertion, rather than replacing just two state entries.
+                for (const auto &sample : Measures.imu)
+                    guard_.sample(get_time_sec(sample->header.stamp));
+                auto predicted_cov = kf.get_P();
+                kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+                if (guard_.reject(lidar_end_time, state_point.pos - last_position_,
+                                  kf.get_x().pos - last_position_, state_point.grav.vec)) {
+                    kf.change_x(state_point);
+                    kf.change_P(predicted_cov);
+                    RCLCPP_WARN(get_logger(), "Rejected horizontal scan jump at %.6f, skipping map insertion", lidar_end_time);
+                    return;
+                }
+                last_position_ = kf.get_x().pos;
+                guard_.begin(lidar_end_time);
+            } else {
+                kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            }
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
@@ -1106,7 +1136,7 @@ private:
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
-            if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
+            if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_, indoor_.get());
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
             // if (map_pub_en) publish_map(pubLaserCloudMap_);
@@ -1165,6 +1195,9 @@ private:
     }
 
 private:
+    std::unique_ptr<indoor::Outputs> indoor_;
+    indoor::HorizontalGuard guard_;
+    Eigen::Vector3d last_position_ = Eigen::Vector3d::Zero();
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect_;

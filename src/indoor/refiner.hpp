@@ -9,6 +9,7 @@ struct Options {
   bool ground = false;
   double sensor_height = 0.41;
   bool preserve_raw_xy_yaw = false;
+  bool level_ground_tilt = true;
 };
 
 class Refiner {
@@ -89,6 +90,15 @@ class Refiner {
     for (auto &p : points) p = heading * p;
     if (options_.ground)
       out.p.z() = elevation_.update(points, out.p, raw.p.z(), options_.sensor_height);
+    // Estimate height in the levelled frame. If requested, undo only the
+    // tilt for both outgoing pose and points, retaining the selected yaw.
+    if (options_.ground && !options_.level_ground_tilt && !tilt.isApprox(Quat::Identity())) {
+      const double dyaw = options_.preserve_raw_xy_yaw ? 0. : yaw(out.q) - yaw(raw.q);
+      const Quat desired = (rotation(Vec(0., 0., dyaw)) * raw.q).normalized();
+      const Quat undo = desired * out.q.conjugate();
+      for (auto &p : points) p = undo * p;
+      out.q = desired;
+    }
     for (auto &p : points) p += out.p;
 
     if (frames_ && dt >= 0.05 && dt <= 0.25) {

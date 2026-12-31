@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include "indoor/horizontal_guard.hpp"
+#include "indoor/pose_covariance.hpp"
 #include "indoor/refiner.hpp"
 #include "indoor/scan_weight.hpp"
 
@@ -131,4 +133,80 @@ TEST(IndoorGeometry, KeepEkfPositionWhenOnlyLevelingIsRequested) {
   ref.correct(raw, wall, out);
   EXPECT_NEAR(out.p.x(), .04, 1e-9);
   EXPECT_NEAR(wall.front().x(), 1.04, 1e-9);
+}
+
+namespace indoor {
+namespace {
+TEST(HorizontalGuard, RejectsOnlyInconsistentGrossHorizontalMotion) {
+  HorizontalGuard guard(1.5);
+  const Vec small(.03, 0., 0.), jump(1.7, 0., 0.);
+  EXPECT_FALSE(guard.reject(.1, small, jump, gravity));
+  guard.begin(0.);
+  for (int i = 1; i <= 20; ++i) guard.sample(i * .005);
+  EXPECT_TRUE(guard.reject(.1, small, jump, gravity));
+  EXPECT_FALSE(guard.reject(.1, small, Vec(.05, .02, 0.), gravity));
+  EXPECT_FALSE(guard.reject(.1, jump, jump, gravity));
+  EXPECT_FALSE(guard.reject(.1, Vec(.149,0,0), Vec(.151,0,0), gravity));
+  // Vertical motion must not trigger the horizontal veto, even if the
+  // initial IMU frame isn't level.
+  EXPECT_FALSE(guard.reject(.1, small, small + gravity, gravity));
+  EXPECT_FALSE(guard.reject(.1, small, jump, Vec::UnitX()));
+}
+
+TEST(HorizontalGuard, RequiresContinuousBoundedPrediction) {
+  HorizontalGuard guard(1.5), disabled;
+  const Vec small(.01, 0., 0.), jump(0., 1.7, 0.);
+  for (auto *g : {&guard, &disabled}) {
+    g->begin(1.);
+    for (int i = 1; i <= 19; ++i) g->sample(1. + i * .005);
+    EXPECT_FALSE(g->reject(1.099, small, jump, gravity));
+    g->sample(1.10);
+    EXPECT_EQ(g->enabled(), g->reject(1.099, small, jump, gravity));
+    for (int i = 21; i <= 60; ++i) g->sample(1. + i * .005);
+    EXPECT_FALSE(g->reject(1.299, small, jump, gravity));
+  }
+  guard.begin(2.);
+  guard.sample(2.005);
+  guard.sample(2.095);
+  guard.sample(2.1);
+  EXPECT_FALSE(guard.reject(2.1, small, jump, gravity));
+  EXPECT_THROW(HorizontalGuard(-.01), std::invalid_argument);
+}
+}  // namespace
+}  // namespace indoor
+
+TEST(IndoorGeometry, GroundHeightCanKeepFullEkfAttitude) {
+  indoor::Refiner ref({false, true, .41, true, false});
+  indoor::State raw, out;
+  raw.q = indoor::rotation(indoor::Vec(.03, -.02, .25));
+  indoor::Cloud floor;
+  for (int i = 10; i < 35; ++i)
+    for (int j = -15; j < 15; ++j)
+      floor.emplace_back(i * .05, j * .05, -.41 + .01 * i * .05);
+  ASSERT_FALSE(indoor::Elevation::level(floor, .41).isApprox(indoor::Quat::Identity()));
+  const indoor::Cloud original = floor;
+  raw.stamp = 100000000;
+  ref.correct(raw, floor, out);
+  EXPECT_TRUE(floor.front().isApprox(original.front()));
+  EXPECT_TRUE(out.q.isApprox(raw.q));
+  raw.p.z() = .01;
+  raw.stamp += 100000000;
+  for (auto &point : floor) point.z() += .01;
+  ref.correct(raw, floor, out);
+  EXPECT_TRUE(out.q.isApprox(raw.q));
+  EXPECT_NEAR(out.p.z(), 0., .001);
+  EXPECT_TRUE((floor.back() - out.p).isApprox(original.back()));
+}
+
+TEST(Odometry, PoseCovarianceInParentFrame) {
+  indoor::PoseCovariance input = indoor::PoseCovariance::Zero();
+  input.diagonal() << 1., 2., 3., 4., 5., 6.;
+  input(0, 3) = input(3, 0) = .2;
+  const auto r = indoor::rotation(indoor::Vec(0., 0., std::acos(-1.) / 2.));
+  const auto out = indoor::parent_pose_covariance(input, r.toRotationMatrix());
+  EXPECT_TRUE(out.isApprox(out.transpose()));
+  EXPECT_NEAR(out(0, 0), 1., 1.e-10);
+  EXPECT_NEAR(out(3, 3), 5., 1.e-10);
+  EXPECT_NEAR(out(4, 4), 4., 1.e-10);
+  EXPECT_NEAR(out(0, 4), .2, 1.e-10);
 }

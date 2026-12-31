@@ -26,7 +26,7 @@ def generate_launch_description():
         *[DeclareLaunchArgument(key, default_value=value, description=help_text)
           for key, value, help_text in options],
         Node(package="fast_lio", executable="fastlio_mapping",
-             parameters=[config], output="screen"),
+             parameters=[config, {"indoor.enabled": False}], output="screen"),
         Node(package="fast_lio", executable="indoor_lio",
              parameters=[config, overrides], output="screen"),
     ])

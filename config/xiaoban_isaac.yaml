@@ -1,5 +1,15 @@
 /**:
   ros__parameters:
+    # In-process scan pairing and ground correction. No separate indoor_lio.
+    indoor:
+      enabled: true
+    output_frame: map
+    level_from_lidar: true
+    imu_height: 0.41
+    use_ground: true
+    level_ground_tilt: false
+    preserve_raw_xy_yaw: true
+    use_imu_prior: false
     common:
       imu_topic: /imu/data
       lid_topic: /odin/points_lio
@@ -12,6 +22,7 @@
     map_file_path: ./test.pcd
     mapping:
       interval_imu: true
+      horizontal_speed_limit_mps: 1.5
       imu_gap_warning_s: 0.00751
       settle_time: 1.65
       stationary_window: 0.65
