@@ -1,16 +1,19 @@
-# 小伴 FAST-LIO2 与室内 SLAM
+# fast-lio2-slam · 小伴室内建图与定位
 
 适用分支为 `feat/ros2-indoor-lio`，基于上游 ROS 2 版本 `cc3c9e8`，开发和回放环境为 Ubuntu 22.04、ROS 2 Humble、Isaac Sim。只使用激光雷达和 IMU 做估计。仿真真值只用于离线评测，没有轮速、控制指令或户型真值输入。
 
-**当前可以完成单次运行中的里程计、三维建图、局部回环、位姿图优化和地图导出。重启后加载已有地图定位尚未实现。** 如果要看这次建图中的全局位姿，订阅 `/slam/odometry`。要在下次开机后复用地图，见[有图定位](#localization)。
+项目统一称为 **fast-lio2-slam**。为兼容原 ROS 2 工程，包名仍为 `fast_lio`。从[四种运行模式](#localization)选择纯里程计、一次建图、历史地图定位或增量建图。
+
+验证结果见[100 户初始化对比](docs/localization-100.md)和[定位性能与资源开销](docs/performance.md)。所有实测来自 27 上的仿真、回放和独立射线测试。RK3588 真机数据待测。
 
 | 需求 | 使用接口 | 说明 |
 | --- | --- | --- |
 | 看 FAST-LIO2 本身的精度 | `/Odometry`、`/cloud_registered` | 前端滤波结果和配准到局部坐标系的单帧点云 |
 | 让 TARE 持续规划、回到起点 | `/planar/odometry`、`/planar/cloud` | 同一时刻、同一局部坐标系，保留三维姿态和高度。探索与返航由 TARE 负责 |
-| 低延迟外推 | `/lio/imu_prediction` | 两次激光校正之间的短时预测 |
+| 高频运动控制输入 | `/lio/odometry_200hz` | 两次激光校正之间按 IMU 速率外推，连续局部坐标系 |
+| 历史地图定位 | `/slam/odometry`、`/slam/status` | 全局位姿和可用状态，失锁时停止发布新全局位姿 |
 | 看回环与全局地图 | `/slam/loops`、`/slam/path`、`/slam/map` | 回环计数、优化后的关键帧轨迹和三维点云 |
-| 导出一次建图 | `/slam/save` | 写出 `graph.json` 和 `optimized.pcd`，不会自动恢复上次会话 |
+| 导出一次建图 | `/slam/save` | 保存位姿图、关键帧点云和全局 PCD，可在下一次启动时加载 |
 
 ## 1. 数据怎样流动
 
@@ -18,6 +21,7 @@
 /imu/data (200 Hz)  +  /odin/points_lio (10 Hz)
                      │
          fastlio_mapping 进程
+         ├─ /lio/odometry_200hz                            camera_init
          ├─ IMU 传播、点云去畸变、迭代 EKF、ikd-Tree
          │   └─ /Odometry + /cloud_registered                camera_init
          └─ 同帧处理、初始坐标旋转、地面高度校正、质量诊断
@@ -25,7 +29,7 @@
              └─ /planar/odometry + /planar/cloud            map
                     ├─ TARE / 局部控制
                     └─ indoor_slam 进程
-                        关键帧 → 回环复核 → iSAM2 → 重投影
+                        建图 / 历史地图配准 / 定位后增量建图
                         /slam/odometry、/slam/path、/slam/map  slam_map
 ```
 
@@ -71,7 +75,7 @@ echo "$OUT"
 ros2 launch fast_lio xiaoban_slam.launch.py output_dir:="$OUT" anchor_sigma:=0.35
 ```
 
-只调前端时改用 `ros2 launch fast_lio xiaoban_slam.launch.py with_slam:=false`。要换外参或噪声参数，复制[小伴配置](config/xiaoban_isaac.yaml)，再用 `config:=/绝对路径/自己的配置.yaml` 传入。直接编辑源码目录的 YAML 后需重新构建安装，或通过 `config` 指向该文件。
+只调前端时改用 `ros2 launch fast_lio xiaoban_slam.launch.py mode:=lio`。要换外参或噪声参数，复制[小伴配置](config/xiaoban_isaac.yaml)，再用 `config:=/绝对路径/自己的配置.yaml` 传入。直接编辑源码目录的 YAML 后需重新构建安装，或通过 `config` 指向该文件。
 
 已有兼容的 `/planar/*` 输入时，可以单独启动后端。新传感器先用 `anchor_sigma:=0.0` 评估。
 
@@ -92,7 +96,7 @@ ros2 topic echo /slam/loops --once
 ros2 run tf2_ros tf2_echo slam_map map
 ```
 
-`tf2_echo` 和 `ros2 topic hz` 都会持续运行，用 Ctrl+C 退出当前观测命令。分别观察 `ros2 topic hz /imu/data`、`ros2 topic hz /Odometry`、`ros2 topic hz /lio/imu_prediction`。仿真加速或离线回放时，命令给出墙钟接收速率，算法步长要看相邻消息的 `header.stamp`。
+`tf2_echo` 和 `ros2 topic hz` 都会持续运行，用 Ctrl+C 退出当前观测命令。分别观察 `ros2 topic hz /imu/data`、`ros2 topic hz /Odometry`、`ros2 topic hz /lio/odometry_200hz`。仿真加速或离线回放时，命令给出墙钟接收速率，算法步长要看相邻消息的 `header.stamp`。
 
 在 RViz2 中把 Fixed Frame 设为 `slam_map`，添加 PointCloud2 的 `/slam/map`、Path 的 `/slam/path` 和 Odometry 的 `/slam/odometry`。观察局部轨迹时改用 `map` 和 `/planar/*`。原始 `camera_init → body` 为单独的 TF 链。`planar_body` 是里程计消息的子坐标系名，这里没有额外广播 `map → planar_body`。
 
@@ -104,11 +108,11 @@ ros2 run tf2_ros tf2_echo slam_map map
 ros2 service call /slam/save std_srvs/srv/Trigger '{}'
 ```
 
-响应中的 `success=True` 和绝对目录表示本次保存成功。`No keyframes yet` 表示还没有有效关键帧。在启动时打印的目录检查文件，将下方路径换成实际保存目录。
+响应中的 `success=True` 和绝对目录表示本次保存成功。只读模式、未确认起点、没有关键帧或写盘失败时返回失败。在启动时打印的目录检查文件，将下方路径换成实际保存目录。
 
 ```bash
 OUT="$HOME/slam_result/本次运行目录"
-ls -lh "$OUT/graph.json" "$OUT/optimized.pcd"
+ls -lhL "$OUT/graph.json" "$OUT/optimized.pcd" "$OUT/keyframes.bin"
 python3 - "$OUT/graph.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
@@ -123,7 +127,7 @@ PY
 
 - `optimized.pcd` 为全局坐标系下的二进制 XYZ 点云。可在 CloudCompare 或 PCL 中查看。它不包含占据、可通行性或语义标签。
 - `graph.json` 含时间戳、局部与优化后的 4×4 位姿、回环边、`anchor_sigma` 和配准统计。`change` 是配准变换在当前中心造成的位移，优化实际修正量要比较同一帧的 `local` 与 `optimized`。
-- 每 25 个关键帧或接受回环时只自动更新 JSON。调用服务或后端正常处理 SIGINT / SIGTERM 退出时保存两份文件。重复保存会覆盖同名快照，进程被强杀时 PCD 可能缺失或比 JSON 旧。每次新任务请使用独立目录。
+- 接受回环后默认立即提交后台保存任务，冻结这一帧的位姿和关键帧索引。单个工作线程从独立的文件游标读取历史点，重建地图并切换快照。手动保存和正常退出会等待后台任务完成。`save_on_loop:=false` 可关闭自动保存。调用服务或正常处理 SIGINT / SIGTERM 退出时保存有变化的会话。每次建图都用独立目录，进程被强制终止可能丢失尚未提交的帧。
 - 前端 `/map_save` 是上游局部点云保存接口，受 `pcd_save.pcd_save_en` 控制，小伴配置默认关闭。`map_file_path` 是前端写出路径，不能用它加载历史地图。
 
 ## 3. FAST-LIO2 前端改了什么
@@ -224,21 +228,89 @@ IMU 接收队列从 10 增至 256。`mapping.imu_gap_warning_s=0.00751` 用于�
 | `/slam/loops` | 每个新关键帧 | 累计加入图的回环因子数，类型 Int32。配准尝试次数见 JSON 的 `trials` |
 | `/slam/map` | 有订阅者且有新输入，平时约每 6 秒传感器时间一次，接受回环后立即刷新 | **首次回环前也能看到**。有回环后使用修正过的历史位姿重建 |
 
-回环计数增加只能说明约束已加入。验证时要检查两帧在独立参考轨迹上是否确实相邻，比较相对位姿误差、优化前后同一批时间戳的轨迹误差，以及墙面是否变窄。后端常驻内存保存历史帧和子图，长时间运行时关注内存增长。仅在需要地图时订阅 `/slam/map` 可减少重建开销。
+只读定位的 `/slam/map` 在检测到新订阅时发布先验地图。建图时可从 `/slam/status` 读取实时状态和帧数，磁盘上的 `graph.json` 只反映已提交的快照。
+
+回环计数增加只能说明约束已加入。验证时要检查两帧在独立参考轨迹上是否确实相邻，比较相对位姿误差、优化前后同一批时间戳的轨迹误差，以及墙面是否变窄。后端压缩存储逐帧点云，按需重算历史子图，长时间运行时仍需关注图和地图索引的内存增长。仅在需要地图时订阅 `/slam/map` 可减少重建开销。
 
 <a id="localization"></a>
-## 5. 有图定位的实现边界
+## 5. 有图定位、持续建图和高速里程计
 
-| 场景 | 当前支持情况 |
+### 5.1 四种模式
+
+同一个 [launch](launch/xiaoban_slam.launch.py) 接受以下四种互斥模式。切换模式时先结束上一进程。示例中的目录是用户自定义路径，换成已保存的实际目录。没有地图时先执行一次建图，保存后退出，再单独执行定位或增量模式。
+
+| mode | 读图 | 写图 | 输出与约束 |
+| --- | --- | --- | --- |
+| `lio` | 否 | 否 | 仅 FAST-LIO2，前端仍维护内部匹配用的局部地图。无 `/planar/*`、无全局后端 |
+| `slam` | 否 | 是 | 默认模式，从空图开始。启动时传入 `map_dir` 会报错，防止误用历史地图 |
+| `localization` | 必须 | 否 | 只读先验地图，定位成功后发布 `/slam/odometry` 和 TF。保存服务返回失败 |
+| `incremental` | 有图时必须先定位 | 是 | 先恢复旧图，确认位姿后开始新会话。图目录必须与输入分开。省略 `map_dir` 表示尚无地图，首轮从空图建起 |
+
+```bash
+ros2 launch fast_lio xiaoban_slam.launch.py mode:=lio
+```
+
+```bash
+ros2 launch fast_lio xiaoban_slam.launch.py mode:=slam output_dir:="$HOME/maps/home-v1"
+```
+
+```bash
+ros2 launch fast_lio xiaoban_slam.launch.py mode:=localization map_dir:="$HOME/maps/home-v1"
+```
+
+```bash
+ros2 launch fast_lio xiaoban_slam.launch.py mode:=incremental \
+  map_dir:="$HOME/maps/home-v1" output_dir:="$HOME/maps/home-v2"
+```
+
+也可使用 `incremental:=true` 开启增量建图。显式提供的 `map_dir` 缺失 PCD 时启动失败，防止把路径错误当成首次建图。下一次使用 `home-v2` 作为输入即可继续。实际驱动和 TARE 由外部工程提供。
+
+### 5.2 冷启动与跟踪
+
+[定位器](scripts/map_localizer.py) 只接收当前 LIO 的局部点云和连续位姿，未知起点搜索不需要指定房间、起点位置或航向。适用条件是重力已对齐、传感器高度接近建图时的高度且地图覆盖起点。输出保留前端六自由度运动，地图匹配优化 XYZ 和偏航。它不做任意翻转姿态下的六维全局搜索。
+
+1. **局部子图**。默认按传感器时间每 0.45 秒尝试一次地图匹配，最多缓存 14 个关键视角。移动至少 0.15 m、转过 0.10 rad 或相隔 1.5 秒时更新视角。用连续 LIO 位姿累积 5.4 m 水平半径内的回波，剔除地面，14 cm 体素采样，最多保留 3,600 点。匹配间隔内用最近可信修正乘当前前端位姿。可通过 `tracking_period` 和 `submap_window` 调整。
+2. **全图检索**。按历史传感器高度分层，用 16 cm 栅格和距离场对每 6° 的航向做平移相关搜索，取至多 13 个分离候选。视角过窄且水平分布退化时等待更多观测。雷达水平视场约 135°，在有足够净空的房内缓慢转向可补足视野。定位节点本身不发布运动指令。
+3. **三维核验**。鲁棒最近邻配准约束 XYZ 与航向。比较非地面结构、几何分布、候选分差和射线遮挡。低分但领先明显的候选还要在不同视角重复全局检索并得到一致位姿。下一次输入继续用当前扫描单独核验。分数是工程评分，不能当作正确概率。
+4. **跟踪和失锁**。已定位后在当前估计附近配准。首个不可靠结果进入 `DEGRADED`，连续三次失败进入 `LOST`。纯定位在证据不足时停止输出新的全局位姿，保留局部 LIO。恢复时优先使用上次可信变换和连续 LIO，拒绝超过 0.45 m 或 0.14 rad 的远端全局候选。机器人被抱到另一房间时应显式重置，不应沿用旧位置约束。
+
+在 RViz2 将 Fixed Frame 设成 `slam_map`，可通过 **2D Pose Estimate** 在 `/initialpose` 提供已知初值。消息类型为 `geometry_msgs/msg/PoseWithCovarianceStamped`，要求父坐标系为 `slam_map`。初值仍需通过局部几何检查。自动全图重搜使用以下命令。
+
+```bash
+ros2 service call /slam/relocalize std_srvs/srv/Trigger '{}'
+ros2 topic echo /slam/status
+```
+
+状态为 JSON 字符串，包含 `mode`、`state`、`score`、`margin`、`searches`、`keyframes` 和 `loops`。`SEARCHING` 表示搜索，`VERIFYING` 等待复核，`TRACKING` 为纯定位有效。无新扫描超过 1 秒墙钟时间显示 `STALE`。下游还需检查消息时间戳，不能将旧 TF 视为当前有效位姿。
+
+### 5.3 增量建图与地图格式
+
+[会话管理](scripts/map_session.py) 在有图时先完成定位。确认前不添加新关键帧、不更新历史位姿、不发布有效全局位姿。第一帧建立固定的新会话到地图的对齐变换，用它统一转换本次前端数据。跨启动边界不构造虚假的相邻里程计边。新会话用已验证的地图匹配作为鲁棒位姿先验，满足原有几何验证的跨次重访可以增加回环边。
+
+`MAPPING` 表示建图。离开已知区域后 `EXTENDING` 表示靠连续 LIO 和已锚定的位姿图向新区域扩展，此时没有持续的先验地图观测。新的地图匹配与已有图相差超过 0.45 m 或 0.14 rad 时进入 `CONFLICT`，暂停写入直至重新一致。开始增量写入后禁止人工改变本次会话原点。如需换位置重启，请保存后另开增量会话。
+
+[存储实现](scripts/map_store.py) 的快照格式标为 `fast-lio2-slam/1`。**迁移地图必须复制整个目录并保留符号链接**，可在进程退出后使用 `cp -a`。仅拿本项目格式的 PCD 可以定位，此时默认按地图坐标系传感器高度 0 m 检索，无法重建历史关键帧图。
+
+| 文件 | 内容与成本 |
 | --- | --- |
-| 本次启动后边走边定位 | 支持。前端在自身增量地图上匹配 |
-| 本次建图过程中重访房间、优化历史轨迹 | 支持。位姿图维护本次会话的全局参考系 |
-| 关机后加载昨天的 PCD，给初始位置并持续定位 | 尚未实现。后端每次创建新的 `Backend`，没有地图加载服务和 `/initialpose` 处理逻辑 |
-| 未知起点、被移动到另一个房间后自动找回位置 | 尚未实现。当前回环依赖已有位姿邻域和小朝向误差 |
+| `optimized.pcd` | 8 cm 体素合并的二进制 XYZ，全局地图可直接浏览。定位以只读内存映射打开，另建最近邻索引及高度检索栅格 |
+| `graph.json` | 每帧局部位姿、优化位姿、时间戳、回环测量、分段起点、先验约束和关键帧块长度。按会话区分重复的传感器时间 |
+| `keyframes.bin` | 以传感器为中心，2 mm 量化到三轴 int16，按帧 zlib 快速压缩并追加。在线读取与后台导出分别最多缓存 8 个解压帧，历史子图按需构造。JSON 只引用上一次成功保存的文件前缀 |
+| `current`、`snapshot-*` | PCD 和图文件写完后切换当前快照链接，正常情况下只保留一个已提交版本。需要预留新旧两份快照共存时的空间 |
+| `frozen.pcd`、`frozen.json` | 旧版地图没有逐帧点云时，作为冻结底图保留。可在其上新增关键帧和约束，但旧版点云内部不能重新变形 |
 
-保存的 PCD 是合并后的点，JSON 没有逐帧点云、描述子库和完整求解器状态。目前没有可以启动“有图模式”的参数。上游说明中的第三方定位项目是相关工作。
+读取时通过原始测量与会话边界重建 iSAM2，重新计算描述子。增量输出会复制并重编码原历史帧以形成可独立迁移的目录，加载耗时随帧数增长。内存中仍有地图索引、描述子和位姿图，内存没有固定上界。断电场景下文件系统持久性、跨版本噪声模型兼容性尚需实测。
 
-**下一阶段设计，尚未开发。** 建图结束时保存带版本、坐标系、传感器标定和分块索引的只读地图，另存关键帧点云和描述子。冷启动时用人工初值或全局候选检索，做多帧几何验证。跟踪时将新扫描匹配到先验地图，只更新全局到局部的变换，由单一节点发布该 TF。弱匹配时报告丢失并重定位，避免把未确认的扫描写回原图。验收应覆盖关机重启、不同起点、相似房间误匹配、搬动后恢复、家具变化和长时间运行。
+### 5.4 200 Hz 高速里程计
+
+四种模式默认启用 `high_rate:=true`，对应参数 `publish.high_rate_en`。[独立 IMU 回调](src/indoor/high_rate.hpp) 在独立回调组中运行，和主滤波更新使用两个执行线程。每次扫描从 EKF 获取位姿、速度、重力和两类零偏作为时间锚点，重放延迟期间的 IMU，再按每个新样本传播。发布 `nav_msgs/msg/Odometry` 到 `/lio/odometry_200hz`，父坐标系为 `camera_init`，子坐标系为 `body`，速度为机体系速度。没有额外发布 TF 或估计预测协方差。
+
+```bash
+ros2 topic hz /lio/odometry_200hz
+ros2 topic echo /lio/odometry_200hz --once
+```
+
+输入为 200 Hz 时每个有效样本产生一次输出。乱序和重复样本丢弃，采样间隔超过 25 ms 或激光锚点超过 250 ms 时停止外推，等待有效校正。使用已标定的固定时间偏移，要求 `common.time_sync_en=false`。墙钟接收间隔受调度影响，控制器要检查时戳。该接口与 `/Odometry` 共用估计信息，不能作为第二个独立观测融合。原 `/lio/imu_prediction` 保留用于旧仿真桥，坐标系和锚点与高速接口不同。
 
 ## 6. 从源码构建与回归
 
@@ -255,7 +327,7 @@ rosdep install --from-paths src --ignore-src -y
   -r src/fast_lio/scripts/requirements-slam.txt
 ```
 
-后端依赖 GTSAM 4.2、NumPy 1.x 和 SciPy，详见[版本约束](scripts/requirements-slam.txt)。使用与 ROS 2 一致的系统 Python。27 更新现有代码时从 `/home/luvbot/workspace/luvbot_lio_ws` 开始执行下面的构建步骤，使用已有的 `../l0_rooms/slam_deps`。
+后端依赖系统 python3-opencv、GTSAM 4.2、NumPy 1.x 和 SciPy，详见[版本约束](scripts/requirements-slam.txt)。使用与 ROS 2 一致的系统 Python。27 更新现有代码时从 `/home/luvbot/workspace/luvbot_lio_ws` 开始执行下面的构建步骤，使用已有的 `../l0_rooms/slam_deps`。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -270,12 +342,13 @@ export PYTHONPATH="$DEPS:${PYTHONPATH:-}" OPENBLAS_NUM_THREADS=1
 ./clean-build/fast_lio/indoor_test
 python3 src/fast_lio/test/test_indoor_graph.py -v
 python3 src/fast_lio/test/test_indoor_recovery.py -v
+python3 src/fast_lio/test/test_map_session.py -v
 ros2 launch fast_lio xiaoban_slam.launch.py --show-args
 ```
 
 [前端用例](test/indoor_test.cpp) 覆盖 IMU 插值与过期、突跳、地面坡度、姿态保留、几何退化、协方差和鲁棒权重。[后端用例](test/test_indoor_graph.py) 覆盖单墙、静止不误触发、变换方向、独立新扫描否决和历史轨迹修正。[延迟修复用例](test/test_indoor_recovery.py) 独立运行。
 
-## 7. 002 号家庭的同数据对照
+## 7. 历史前端对照实验（002 号家庭）
 
 代码版本为 `e0d2512`，记录为 27 上的 `002-20261230-201917`，Isaac Sim 双足小伴，10 m 雷达，时长约 804.9 秒，行走约 255.8 m。回放原始量程和 IMU，仿真位姿只在回放后评测。各组使用共同的 8,023 个扫描时间戳，按首帧水平位置和航向对齐，Z 比较相对首帧的高度变化。倾角误差为横滚与俯仰误差的二范数。表内每项均为均方根误差。
 

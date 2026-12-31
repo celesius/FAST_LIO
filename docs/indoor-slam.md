@@ -1,5 +1,7 @@
 # Indoor SLAM for ROS 2
 
+> This document covers the original within-session backend. For current multi-session storage, initialization, and modes, see the [fast-lio2-slam guide](../README.md#localization).
+
 The experimental `indoor_slam` process adds pose graph optimization to the continuous local odometry from the integrated `fastlio_mapping` frontend or the standalone `indoor_lio` adapter. See the [Chinese README](../README.md) for the combined launch file. Use a new process and output directory for each independent mapping session.
 
 ## Installation
@@ -23,11 +25,11 @@ The backend requires `planar/odometry` and `planar/cloud` with equal scan-end ti
 * `slam/path` contains all reoptimized keyframe poses.
 * `slam/loops` counts inserted factors.
 * `slam/map` rebuilds the point cloud from corrected keyframes on demand, at most every six sensor seconds during normal mapping and immediately following loop closure.
-* `ros2 service call /slam/save std_srvs/srv/Trigger '{}'` writes graph.json and optimized.pcd. Orderly shutdown saves the same files. Each save replaces the previous snapshot in the configured directory.
+* `ros2 service call /slam/save std_srvs/srv/Trigger '{}'` commits graph.json, optimized.pcd and the compressed keyframe prefix. Orderly shutdown saves the same files. Each save replaces the previous snapshot in the configured directory.
 
 ## Validation boundary
 
-The detector uses a Scan Context style maximum-height descriptor on five-keyframe local submaps, a spatial prior, trimmed robust ICP, normal diversity checks, independent newest-scan alignment and two consistent observations. Measurements enter a robust SE(3) GTSAM iSAM2 graph. All keyframe clouds are transformed again when exporting the map. Candidate gating assumes gravity alignment, nearby revisits (1.6 m) and small heading drift. This is local loop closure. It does not provide kidnapped-robot recovery or global localization in a prior map. Stored keyframes and graph size grow with path length.
+The detector uses a Scan Context style maximum-height descriptor on five-keyframe local submaps, a spatial prior, trimmed robust ICP, normal diversity checks, independent newest-scan alignment and two consistent observations. Measurements enter a robust SE(3) GTSAM iSAM2 graph. All keyframe clouds are transformed again when exporting the map. Candidate gating assumes gravity alignment, nearby revisits (1.6 m) and small heading drift. This is local loop closure. The independent map localizer handles initialization in a prior map. Stored keyframes and graph size grow with path length.
 
 Run `python3 test/test_indoor_graph.py -v` in the backend environment. The synthetic tests check featureless scans, no motion, transform direction, newest-scan rejection, history correction and continuity of the input. Validate real sensor timing, IMU noise, calibration, repeated structures, and loop-edge errors independently before deployment. The low-noise simulation parameters are intentionally kept outside the robot configuration.
 
