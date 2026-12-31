@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -152,6 +153,43 @@ class Sessions(unittest.TestCase):
         (self.source / 'optimized.pcd').write_bytes(b'')
         with self.assertRaises(ValueError):
             read_pcd(self.source / 'optimized.pcd')
+
+    def test_background_commit_does_not_mix_later_frames(self):
+        self.addCleanup(self.g.close)
+        started, release = Event(), Event()
+
+        def paused_write(path, points):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError('test writer timed out')
+            write_pcd(path, points)
+
+        self.g.process(10.0, np.eye(4), self.target)
+        with patch('map_store.write_pcd', side_effect=paused_write):
+            self.g.save_loop()
+            try:
+                self.assertTrue(started.wait(3))
+                self.g.process(16.0, np.eye(4), self.target)
+                self.g.finish_save(wait=False)
+                self.assertEqual(json.loads((self.source / 'graph.json').read_text())['keyframes'], 1)
+            finally:
+                release.set()
+            self.g.finish_save()
+        self.assertEqual(json.loads((self.source / 'graph.json').read_text())['keyframes'], 2)
+        self.assertTrue(self.g.save())
+        self.assertEqual(json.loads((self.source / 'graph.json').read_text())['keyframes'], 3)
+
+    def test_background_failure_retry(self):
+        self.addCleanup(self.g.close)
+        self.g.process(10.0, np.eye(4), self.target)
+        with patch('map_store.write_pcd', side_effect=OSError('disk full')):
+            self.g.save_loop()
+            with self.assertRaises(OSError):
+                self.g.finish_save()
+        self.assertTrue(self.g.dirty)
+        self.assertEqual(json.loads((self.source / 'graph.json').read_text())['keyframes'], 1)
+        self.assertTrue(self.g.save())
+        self.assertFalse(self.g.dirty)
 
 
 if __name__ == '__main__':

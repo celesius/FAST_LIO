@@ -1,10 +1,19 @@
 """State transitions shared by ROS and offline session tests."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from indoor_graph import Backend, apply
 from map_localizer import Localizer, MapIndex, difference
 from map_store import reference, restore, save_snapshot
+
+
+def write_view(view, directory, frame):
+    try:
+        if not save_snapshot(view, directory, frame, prepared=True):
+            raise OSError('Empty map snapshot')
+    finally:
+        view.frames.file.close()
 
 
 class Session:
@@ -33,6 +42,7 @@ class Session:
         self.localizer = self.graph = None
         self.status = 'MAPPING'
         self.dirty = False
+        self.writer = self.pending_save = None
         self.conflict = False
         if source:
             root = Path(source).expanduser().resolve(strict=True)
@@ -108,7 +118,36 @@ class Session:
             return self.localizer.index.points
         return self.graph.map_points()
 
+    def finish_save(self, wait=True):
+        job = self.pending_save
+        if job is None or (not wait and not job.done()):
+            return
+        self.pending_save = None
+        job.result()
+        self.dirty = len(self.graph.poses) != self.saving_count
+
+    def save_loop(self):
+        """Called immediately after add() has already refreshed loop corrections."""
+        self.finish_save()
+        if not self.graph or not self.dirty:
+            return
+        if self.writer is None:
+            self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='map-save')
+        view = self.graph.snapshot_view()
+        self.saving_count = len(view.poses)
+        self.pending_save = self.writer.submit(write_view, view, self.directory, self.frame)
+
+    def close(self):
+        try:
+            self.finish_save()
+        finally:
+            if self.writer:
+                self.writer.shutdown()
+            if self.graph:
+                self.graph.frames.file.close()
+
     def save(self):
+        self.finish_save()
         if self.graph is None or (self.localizer and self.base is None):
             return False
         if self.dirty:

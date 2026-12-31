@@ -1,5 +1,6 @@
 """Short-range Scan Context, independent 3D geometry checks and SE(3) iSAM2."""
 import math
+from copy import copy
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -247,6 +248,16 @@ class Backend:
         result = self.solver.calculateEstimate()
         self.corrections = [result.atPose3(k).matrix() @ inverse(p)
                             for k, p in enumerate(self.poses)]
+
+    def snapshot_view(self):
+        """Freeze append-only metadata after a loop. Never use iSAM2 off-thread."""
+        view = copy(self)
+        view.solver = view.descriptors = view.paths = None
+        for field in ('poses', 'stamps', 'sessions', 'fixes', 'loops', 'corrections'):
+            # Existing entries are immutable. refresh() replaces the full list.
+            setattr(view, field, getattr(self, field).copy())
+        view.frames = self.frames.reader()
+        return view
 
     def find_loop(self, i):
         pose = self.corrections[i] @ self.poses[i]

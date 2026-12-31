@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import zlib
 from collections import OrderedDict
+from copy import copy
 from pathlib import Path
 
 import numpy as np
@@ -109,6 +110,16 @@ class Frames:
         self.file.flush()
         os.fsync(self.file.fileno())
 
+    def reader(self):
+        """Open a committed prefix with an independent cursor for the writer thread."""
+        self.sync()
+        handle = open(self.file.name, 'rb')
+        view = copy(self)
+        view.file = handle
+        view.blocks = self.blocks.copy()
+        view.cache = OrderedDict()
+        return view
+
 
 def decode(data, center):
     inflater = zlib.decompressobj()
@@ -175,13 +186,14 @@ def restore(graph, folder, frame):
     graph.refresh()
 
 
-def save_snapshot(graph, directory, frame):
+def save_snapshot(graph, directory, frame, *, prepared=False):
     """Publish PCD and graph as one generation. Never overwrite the source map."""
     if not graph.poses:
         return False
     directory = Path(directory)
-    graph.refresh()
-    graph.frames.sync()
+    if not prepared:
+        graph.refresh()
+        graph.frames.sync()
     if graph.frozen is not None and not (directory / 'frozen.json').exists():
         write_pcd(directory / 'frozen.pcd', graph.frozen)
         (directory / 'frozen.json').write_text(json.dumps(graph.legacy))

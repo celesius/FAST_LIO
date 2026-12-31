@@ -106,6 +106,7 @@ class IndoorSlam(Node):
         self.last_state = state
 
     def monitor(self):
+        self.check_save()
         self.report()
         count = self.map.get_subscription_count()
         if count > self.map_subs and self.session.localizer:
@@ -167,7 +168,7 @@ class IndoorSlam(Node):
             if len(graph.loops) > old:
                 self.get_logger().info('LOOP ' + json.dumps(graph.loops[-1]))
                 if self.auto_save:
-                    self.safe_save()
+                    self.check_save(start=True)
         if (graph is not None and self.map.get_subscription_count() and
                 (t-self.last_map >= 6. or len(graph.loops) > old)):
             self.publish_map(tf.header)
@@ -184,7 +185,16 @@ class IndoorSlam(Node):
             path.poses.append(p)
         self.path.publish(path)
 
+    def check_save(self, start=False, wait=False):
+        try:
+            self.session.finish_save(wait=wait or start)
+            if start:
+                self.session.save_loop()
+        except (OSError, ValueError) as exc:
+            self.get_logger().error(f'Loop snapshot failed: {exc}')
+
     def safe_save(self):
+        self.check_save(wait=True)
         try:
             return self.session.save()
         except (OSError, ValueError) as exc:
@@ -212,8 +222,7 @@ def main():
             rclpy.spin_once(node, timeout_sec=.2)
     finally:
         node.safe_save()
-        if node.graph is not None:
-            node.graph.frames.file.close()
+        node.session.close()
         node.destroy_node()
         rclpy.shutdown()
 
