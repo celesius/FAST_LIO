@@ -1,6 +1,6 @@
 # Indoor SLAM for ROS 2
 
-The experimental `indoor_slam` process adds pose graph optimization to the continuous local odometry from `indoor_lio`. Use a new process and output directory for each independent mapping session.
+The experimental `indoor_slam` process adds pose graph optimization to the continuous local odometry from the integrated `fastlio_mapping` frontend or the standalone `indoor_lio` adapter. See the [Chinese README](../README.md) for the combined launch file. Use a new process and output directory for each independent mapping session.
 
 ## Installation
 
@@ -13,7 +13,7 @@ python3 -c 'import gtsam, numpy, scipy, rclpy'
 ros2 run fast_lio indoor_slam --ros-args -p output_dir:="$HOME/slam_map_01"
 ```
 
-Start the FAST-LIO mapping and indoor correction nodes as documented in [indoor-lio.md](indoor-lio.md). Set `preserve_raw_xy_yaw:=true` on the indoor node to retain EKF horizontal motion while applying ground leveling. It defaults to false. The diagnostic `lio/conditioning` reports the eigenvalue ratio of the horizontal scan-matching information block with the numerical prior removed. A ratio near zero indicates weak geometry along at least one axis. A value of -1 indicates insufficient usable matches. This scalar is an asynchronous diagnostic.
+If using the standalone adapter, start the FAST-LIO mapping and indoor correction nodes as documented in [indoor-lio.md](indoor-lio.md). Set `preserve_raw_xy_yaw:=true` on the indoor node to retain EKF horizontal motion while applying ground leveling. It defaults to false. The diagnostic `lio/conditioning` reports the eigenvalue ratio of the horizontal scan-matching information block with the numerical prior removed. A ratio near zero indicates weak geometry along at least one axis. A value of -1 indicates insufficient usable matches. This scalar is an asynchronous diagnostic.
 
 ## Frames and outputs
 

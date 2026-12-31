@@ -1,4 +1,6 @@
-# ROS 2 室内 LIO 校正
+# ROS 2 室内 LIO 校正的分进程用法
+
+> 本文记录分进程对照方式。小伴的推荐入口见[中文 README](../README.md)。使用内置输出时，请勿再启动独立的 `indoor_lio`。
 
 基线为上游 ROS2 分支的 `cc3c9e8`。本分支将室内仿真中的 LIO 校正逻辑移植为可独立启停的 C++ 节点。原来的 `mapping.launch.py` 继续只运行上游定位链路。新增节点消费 FAST-LIO2 的位姿与配准点云，并从同一 IMU 流做短时预测。它不向上游滤波器、协方差或 ikd-Tree 写入状态，也不使用轮速、控制指令、仿真真值或预置地图。
 
@@ -24,7 +26,7 @@ ros2 launch fast_lio indoor.launch.py config:=/absolute/path/to/rig.yaml \
   use_imu_prior:=true use_ground:=true level_from_lidar:=true
 ```
 
-使用 `/**` 参数作用域以便两个节点都能读到 common.imu_topic 和 mapping.extrinsic_R。已有 FAST-LIO2 进程时，只需运行 `ros2 run fast_lio indoor_lio --ros-args --params-file /absolute/path/to/rig.yaml`，避免多个节点发布同名话题。不要同时启用其他发布相同校正话题的仿真桥。
+使用 `/**` 参数作用域以便两个节点都能读到 common.imu_topic 和 mapping.extrinsic_R。已有 FAST-LIO2 进程且其 `indoor.enabled=false` 时，只需运行 `ros2 run fast_lio indoor_lio --ros-args --params-file /absolute/path/to/rig.yaml`，避免多个节点发布同名话题。不要同时启用其他发布相同校正话题的仿真桥。
 
 ## 接口与开关
 
@@ -46,7 +48,7 @@ ros2 launch fast_lio indoor.launch.py config:=/absolute/path/to/rig.yaml \
 1. [motion.hpp](../src/indoor/motion.hpp) 缓存 IMU 并从校正时间重放剩余区间。对重复、乱序、缺失和过期数据分别做检查。
 2. [refiner.hpp](../src/indoor/refiner.hpp) 用帧间预测与原始增量的差进行连续加权。运动先验异常时回退，匹配少于 35 且原始增量合理时沿用原始增量，避免弱匹配时积累未验证的惯性速度。
 3. [matcher.hpp](../src/indoor/matcher.hpp) 按历史回波质心拟合局部直线，迭代修正水平位置和航向。单次修正超过 0.10 m 或 0.035 rad 时舍弃该次拟合。
-4. [elevation.hpp](../src/indoor/elevation.hpp) 提供近地拟合与重叠区域的中值高程估计。[node.cpp](../src/indoor/node.cpp) 负责精确配对、输入布局检查和消息发布。
+4. [elevation.hpp](../src/indoor/elevation.hpp) 提供近地拟合与重叠区域的中值高程估计。[node.cpp](../src/indoor/node.cpp) 负责精确配对，[outputs.cpp](../src/indoor/outputs.cpp) 负责输入布局检查和消息发布。
 5. [回归用例](../test/indoor_test.cpp) 覆盖延迟校正、预测过期、异常位移、运动中启动加稀疏观测、坡度与高程。回放时只重发传感器输入，不能同时回放录制的估计输出。
 
 精度评估需使用共同时间区间和统一起点对齐，分别报告原始位姿、校正位姿、IMU 预测的 RMSE、P95、峰值与弱匹配时段。先跑原始输出与默认局部配准，再分别开启运动先验和高程校正。短片段能检查通信、时间配对与数值稳定性，无法替代包含静止启动和返回起点的全程精度验证。
