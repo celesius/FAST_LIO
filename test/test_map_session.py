@@ -179,6 +179,28 @@ class Sessions(unittest.TestCase):
         np.testing.assert_allclose(b.corrections, self.g.graph.corrections, atol=1.0e-4)
         self.assertLessEqual(len(b.frames.cache), 8)
 
+    def test_restore_preserves_seeds_after_corrected_loop(self):
+        # Use an explicit accepted edge to test the graph independent of ICP.
+        g = self.g.graph
+        rng = np.random.default_rng(187)
+        world = rng.uniform(-1., 1., size=(200, 3))
+        with patch.object(g, 'find_loop', return_value=None):
+            for i in range(1, 42):
+                pose = transform(.04 * i, [.57 * i, .14 * np.sin(i), .05])
+                edge = None
+                if i in (15, 31):
+                    j = i - 12
+                    rel = inverse(g.poses[j]) @ pose
+                    constraint = transform(.02, [.08, -.13, .025]) @ rel
+                    edge = dict(i=i, j=j, stamp=4. + i, measurement=constraint.tolist())
+                self.assertTrue(g.add(4. + i, pose, apply(pose, world), edge=edge))
+        self.g.dirty = True
+        self.assertTrue(self.g.save())
+        self.assertGreater(np.linalg.norm(g.corrections[-1] - np.eye(4)), .001)
+        b = self.new('incremental', self.source, self.root / 'reloaded').graph
+        np.testing.assert_allclose(b.corrections, g.corrections, atol=1e-10, rtol=0.)
+        np.testing.assert_array_equal(b.map_points(), read_pcd(self.source / 'optimized.pcd'))
+
     def test_restart_no_implicit_motion_edge(self):
         base = self.source
         for k in range(2):

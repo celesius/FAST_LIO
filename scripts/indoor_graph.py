@@ -246,8 +246,14 @@ class Backend:
         if edge is not None:
             for _ in range(4):
                 self.solver.update()
-        if not replay and (edge is not None or fix is not None or (self.loops and self.anchor_sigma and i % 5 == 0)):
-            self.refresh()
+        if edge is not None or fix is not None or (self.loops and self.anchor_sigma and i % 5 == 0):
+            if replay:
+                # The next iSAM2 initial value uses the previous correction.
+                # Restore the same seed as live mapping, without refreshing
+                # every past pose. restore() refreshes the full graph once.
+                self.corrections[i] = self.solver.calculateEstimatePose3(i).matrix() @ inverse(pose)
+            else:
+                self.refresh()
         return True
 
     def refresh(self):
