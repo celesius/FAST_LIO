@@ -8,6 +8,7 @@
 #include <so3_math.h>
 #include <Eigen/Eigen>
 #include <common_lib.h>
+#include "indoor/imu_gap.hpp"
 #include <pcl/common/io.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -93,6 +94,7 @@ class ImuProcess
   V3D acc_s_last;
   double start_timestamp_;
   double last_lidar_end_time_ = 0.;
+  bool previous_empty_ = false;
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
@@ -422,8 +424,44 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
   double t1,t2,t3;
   t1 = omp_get_wtime();
 
-  if(meas.imu.empty()) {return;};
+  // The caller reuses this cloud. An early return must never publish the
+  // previous scan under a new stamp or insert it again into the map.
+  cur_pcl_un_->clear();
   assert(meas.lidar != nullptr);
+  if (meas.imu.empty()) {
+    const bool consecutive = previous_empty_;
+    previous_empty_ = true;
+    if (consecutive || imu_need_init_ || interval_imu || !last_imu_ || !meas.imu_after)
+      return;
+    const auto &next = *meas.imu_after;
+    const double left = rclcpp::Time(last_imu_->header.stamp).seconds();
+    const double right = rclcpp::Time(next.header.stamp).seconds();
+    const double end = meas.lidar_end_time;
+    const double fraction = indoor::gapFraction(left, last_lidar_end_time_, end, right);
+    if (fraction < 0.) return;
+
+    // Only the private integration copy gets an endpoint. Raw IMU diagnostics,
+    // high-rate predictions and the horizontal guard still see real samples.
+    auto sample = std::make_shared<sensor_msgs::msg::Imu>(*last_imu_);
+    sample->header.stamp = rclcpp::Time(static_cast<int64_t>(std::llround(end * 1e9)));
+    auto interpolate = [fraction](geometry_msgs::msg::Vector3 &a,
+                                  const geometry_msgs::msg::Vector3 &b) {
+      a.x += fraction * (b.x - a.x);
+      a.y += fraction * (b.y - a.y);
+      a.z += fraction * (b.z - a.z);
+      return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z);
+    };
+    if (!interpolate(sample->angular_velocity, next.angular_velocity) ||
+        !interpolate(sample->linear_acceleration, next.linear_acceleration))
+      return;
+    MeasureGroup bounded = meas;
+    bounded.imu.push_back(sample);
+    std::cerr << "IMU empty scan: bracketed endpoint at " << end
+              << " s, measured gap " << right - left << " s" << std::endl;
+    UndistortPcl(bounded, kf_state, *cur_pcl_un_);
+    return;
+  }
+  previous_empty_ = false;
 
   if (imu_need_init_)
   {

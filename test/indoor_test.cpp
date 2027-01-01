@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "indoor/imu_gap.hpp"
 #include "indoor/high_rate.hpp"
 #include "indoor/horizontal_guard.hpp"
 #include "indoor/pose_covariance.hpp"
@@ -232,4 +233,17 @@ TEST(HighRate, DelayedAnchorBiasCorrectionAndGap) {
   EXPECT_FALSE(predictor.push(sample(55), out, rate));
   EXPECT_FALSE(predictor.push(sample(65), out, rate));
   EXPECT_FALSE(predictor.push(sample(66), out, rate));
+}
+
+TEST(ImuGap, MeasuredBracketsOnly)
+{
+    EXPECT_NEAR(indoor::gapFraction(20.300615821, 20.321578571, 20.424783038, 20.430429839),
+                0.124167217 / 0.129814018, 1e-12);
+    EXPECT_DOUBLE_EQ(indoor::gapFraction(1., 1., 1.0625, 1.125), .5);
+    EXPECT_LT(indoor::gapFraction(1., 1.1, 1.2, 1.21), 0.);
+    EXPECT_LT(indoor::gapFraction(1., .99, 1.1, 1.11), 0.);
+    EXPECT_LT(indoor::gapFraction(1., 1.1, 1.1, 1.11), 0.);
+    EXPECT_LT(indoor::gapFraction(1., 1.02, 1.1, 1.1), 0.);
+    EXPECT_LT(indoor::gapFraction(1., 1.02, 1.1, 1.09), 0.);
+    EXPECT_LT(indoor::gapFraction(1., 1.02, 1.1, NAN), 0.);
 }
